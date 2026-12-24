@@ -21,7 +21,8 @@ pub mod sync_v2;
 pub mod sync_v2_crypto;
 
 pub use chat::{
-    ChatMessage, QuoteRef, ReactionKind, StickerInfo, ThreadInfo, TypingEvent, ZALO_REACTIONS,
+    ChatMessage, IncomingReactionEvent, QuoteRef, ReactionKind, StickerInfo, ThreadInfo,
+    TypingEvent, ZALO_REACTIONS,
 };
 pub use group::{GroupInfo, PollInfo, PollOption};
 pub use media::{UploadedFile, UploadedPhoto};

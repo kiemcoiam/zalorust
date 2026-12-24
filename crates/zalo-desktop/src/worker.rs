@@ -2273,6 +2273,70 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                         }
 
                         let own_uid = session.own_uid();
+
+                        // Intercept real-time incoming reactions (`reacts` / `reactGroups` / `chat.reaction`)
+                        let react_evs = chat::extract_ws_reactions(&ev, &own_uid);
+                        if !react_evs.is_empty() {
+                            let thread_names: HashMap<String, String> = store
+                                .list_threads(500)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|t| (t.id, t.name))
+                                .collect();
+                            let mut react_changed = false;
+                            let mut touched_active = false;
+                            for re in react_evs {
+                                let who = if re.is_self {
+                                    "Bạn".to_string()
+                                } else if !re.sender_name.is_empty() {
+                                    re.sender_name.clone()
+                                } else if let Some(n) = thread_names.get(&re.sender_id) {
+                                    n.clone()
+                                } else if !re.is_group {
+                                    thread_names
+                                        .get(&re.thread_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| "Đối phương".into())
+                                } else {
+                                    "Thành viên".into()
+                                };
+                                let short_who: String = who.chars().take(18).collect();
+                                let preview = format!("{short_who} đã thả {} vào tin nhắn", re.emoji);
+                                if store
+                                    .apply_incoming_reaction(
+                                        &re.thread_id,
+                                        &re.target_msg_id,
+                                        &re.target_cli_msg_id,
+                                        &re.reaction_key,
+                                        re.is_remove,
+                                        Some(&preview),
+                                        re.ts_ms,
+                                    )
+                                    .unwrap_or(false)
+                                {
+                                    react_changed = true;
+                                    if active_thread.as_deref() == Some(re.thread_id.as_str()) {
+                                        touched_active = true;
+                                    }
+                                }
+                            }
+                            if react_changed {
+                                if let Ok(threads) = store.list_threads(300) {
+                                    emit(WorkerEvent::ThreadsLoaded(threads));
+                                }
+                                if touched_active {
+                                    if let Some(ref tid) = active_thread {
+                                        if let Ok(list) = store.get_messages(tid, active_limit) {
+                                            emit(WorkerEvent::MessagesLoaded {
+                                                thread_id: tid.clone(),
+                                                messages: list,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         let msgs = chat::extract_ws_messages(&ev, &own_uid);
                         let mut changed = false;
                         let mut latest_notify: Option<(String, String, String)> = None;

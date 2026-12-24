@@ -298,6 +298,64 @@ impl MessageStore {
         self.insert_message_with_options(m, false, false)
     }
 
+/// Format a clean sidebar preview line with sender prefix (Zalo PC style):
+/// - Own messages (1-1 & group): `Bạn: <body...>`
+/// - Group messages from others: `<Tên>: <body...>`
+/// - Incoming 1-1 messages: `<body...>`
+///
+/// Also strips verbose quote headers (`↪ ... \n`) so the actual reply text shows first.
+pub fn format_sidebar_preview(
+    sender_name: &str,
+    is_self: bool,
+    is_group: bool,
+    raw_content: &str,
+) -> String {
+    // Strip leading quote header line (`↪ Name: "..."\n`) so preview shows the actual reply
+    let body_src = if raw_content.starts_with("↪ ") {
+        raw_content
+            .split_once('\n')
+            .map(|(_, rest)| rest.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw_content)
+    } else {
+        raw_content
+    };
+    let one_line: String = body_src
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .collect();
+    let trimmed = one_line.trim();
+    let body = match trimmed {
+        "" => "[Tin nhắn]",
+        "[Hình ảnh]" => "📷 Hình ảnh",
+        "[Tệp đính kèm]" => "📎 Tệp đính kèm",
+        "[Sticker]" => "Sticker",
+        "[Tin nhắn thoại]" => "🎤 Tin nhắn thoại",
+        "[Video]" => "🎬 Video",
+        other => other,
+    };
+
+    if is_self {
+        format!("Bạn: {body}")
+    } else if is_group {
+        let name = sender_name.trim();
+        let looks_like_raw_id = name.is_empty()
+            || name.bytes().all(|b| b.is_ascii_digit())
+            || (name.len() >= 20
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()));
+        if looks_like_raw_id {
+            body.to_string()
+        } else {
+            let short_name: String = name.chars().take(18).collect();
+            format!("{short_name}: {body}")
+        }
+    } else {
+        body.to_string()
+    }
+}
+
     /// Insert or ignore a message, index Vietnamese-folded text in FTS5,
     /// and update thread metadata (`is_group`, `last_preview`, `unread_count`).
     pub fn insert_message_with_options(
@@ -349,6 +407,12 @@ impl MessageStore {
             } else {
                 m.sender_name.clone()
             };
+            let preview = Self::format_sidebar_preview(
+                &m.sender_name,
+                m.is_self,
+                is_group,
+                &m.content,
+            );
             self.conn.execute(
                 "INSERT INTO threads (id, name, is_group, last_preview, last_ts_ms, unread_count)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -361,7 +425,7 @@ impl MessageStore {
                     m.thread_id,
                     fallback_name,
                     is_group as i64,
-                    m.content,
+                    preview,
                     m.ts_ms,
                     unread_delta
                 ],
@@ -400,8 +464,9 @@ impl MessageStore {
             )?;
 
             let mut inserted = 0usize;
-            // Track newest inserted message per thread_id to update `threads` once per thread.
-            let mut latest_per_thread: HashMap<&str, (bool, &str, &str, i64)> = HashMap::new();
+            // Track newest inserted message per thread_id: (is_group, is_self, sender_name, content, ts_ms)
+            let mut latest_per_thread: HashMap<&str, (bool, bool, &str, &str, i64)> =
+                HashMap::new();
 
             for (m, is_group) in items {
                 let folded = fold_vietnamese(&m.content);
@@ -432,31 +497,37 @@ impl MessageStore {
                     let sender_folded = fold_vietnamese(&m.sender_name);
                     stmt_fts.execute(params![m.msg_id, m.thread_id, sender_folded, folded])?;
 
-                    let entry = latest_per_thread
-                        .entry(m.thread_id.as_str())
-                        .or_insert((*is_group, m.sender_name.as_str(), m.content.as_str(), m.ts_ms));
+                    let entry = latest_per_thread.entry(m.thread_id.as_str()).or_insert((
+                        *is_group,
+                        m.is_self,
+                        m.sender_name.as_str(),
+                        m.content.as_str(),
+                        m.ts_ms,
+                    ));
                     if *is_group {
                         entry.0 = true;
                     }
-                    if m.ts_ms >= entry.3 {
-                        entry.1 = m.sender_name.as_str();
-                        entry.2 = m.content.as_str();
-                        entry.3 = m.ts_ms;
+                    if m.ts_ms >= entry.4 {
+                        entry.1 = m.is_self;
+                        entry.2 = m.sender_name.as_str();
+                        entry.3 = m.content.as_str();
+                        entry.4 = m.ts_ms;
                     }
                 }
             }
 
-            for (tid, (is_group, sender_name, content, ts_ms)) in latest_per_thread {
+            for (tid, (is_group, is_self, sender_name, content, ts_ms)) in latest_per_thread {
                 let fallback_name = if is_group {
                     format!("Nhóm {tid}")
                 } else {
                     sender_name.to_string()
                 };
+                let preview = Self::format_sidebar_preview(sender_name, is_self, is_group, content);
                 stmt_thread.execute(params![
                     tid,
                     fallback_name,
                     is_group as i64,
-                    content,
+                    preview,
                     ts_ms
                 ])?;
             }
@@ -582,6 +653,44 @@ impl MessageStore {
                 }
             }
 
+            // 5. Refresh sidebar `threads.last_preview` with sender-prefixed format (`Tên: nội dung`)
+            //    from each thread's actual latest message.
+            let latest_rows: Vec<(String, bool, bool, String, String, i64)> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT t.id, t.is_group, m.is_self, m.sender_name, m.content, m.ts_ms
+                     FROM threads t
+                     JOIN messages m ON m.rowid = (
+                         SELECT m2.rowid FROM messages m2
+                         WHERE m2.thread_id = t.id
+                         ORDER BY m2.ts_ms DESC
+                         LIMIT 1
+                     )",
+                )?;
+                let rows: Vec<_> = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)? != 0,
+                            r.get::<_, i64>(2)? != 0,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i64>(5)?,
+                        ))
+                    })?
+                    .filter_map(Result::ok)
+                    .collect();
+                rows
+            };
+            {
+                let mut upd_prev = self.conn.prepare_cached(
+                    "UPDATE threads SET last_preview = ?2, last_ts_ms = MAX(last_ts_ms, ?3) WHERE id = ?1",
+                )?;
+                for (tid, is_group, is_self, sname, content, ts_ms) in latest_rows {
+                    let preview = Self::format_sidebar_preview(&sname, is_self, is_group, &content);
+                    upd_prev.execute(params![tid, preview, ts_ms])?;
+                }
+            }
+
             Ok(updated)
         })();
 
@@ -642,6 +751,85 @@ impl MessageStore {
             params![msg_id, updated],
         )?;
         Ok(())
+    }
+
+    /// Apply a real-time incoming WebSocket reaction to the target message (`msg_id` or `cli_msg_id`)
+    /// and update the thread's sidebar `last_preview` (e.g. `Em💕 đã thả ❤️ vào tin nhắn`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_incoming_reaction(
+        &self,
+        thread_id: &str,
+        target_msg_id: &str,
+        target_cli_msg_id: &str,
+        reaction_key: &str,
+        is_remove: bool,
+        preview_text: Option<&str>,
+        ts_ms: i64,
+    ) -> Result<bool> {
+        let found: Option<(String, Option<String>)> = if !target_msg_id.is_empty() {
+            self.conn
+                .query_row(
+                    "SELECT msg_id, reactions_json FROM messages WHERE msg_id = ?1",
+                    params![target_msg_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+        } else {
+            None
+        }
+        .or_else(|| {
+            if target_cli_msg_id.is_empty() {
+                None
+            } else {
+                self.conn
+                    .query_row(
+                        "SELECT msg_id, reactions_json FROM messages WHERE thread_id = ?1 AND cli_msg_id = ?2 LIMIT 1",
+                        params![thread_id, target_cli_msg_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+            }
+        });
+
+        let mut changed = false;
+        if let Some((real_msg_id, existing)) = found {
+            let mut counts: HashMap<String, i64> = existing
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            if is_remove {
+                if let Some(c) = counts.get_mut(reaction_key) {
+                    *c = (*c - 1).max(0);
+                    if *c == 0 {
+                        counts.remove(reaction_key);
+                    }
+                }
+            } else {
+                *counts.entry(reaction_key.to_string()).or_insert(0) += 1;
+            }
+            let updated = serde_json::to_string(&counts)?;
+            self.conn.execute(
+                "UPDATE messages SET reactions_json = ?2 WHERE msg_id = ?1",
+                params![real_msg_id, updated],
+            )?;
+            changed = true;
+        }
+
+        if let Some(prev) = preview_text {
+            if !prev.is_empty() && !is_remove {
+                self.conn.execute(
+                    "UPDATE threads
+                     SET last_preview = CASE WHEN ?3 >= last_ts_ms THEN ?2 ELSE last_preview END,
+                         last_ts_ms = MAX(last_ts_ms, ?3)
+                     WHERE id = ?1",
+                    params![thread_id, prev, ts_ms],
+                )?;
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
 
     /// Anti-Recall: mark message as recalled without erasing the archived content.

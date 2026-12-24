@@ -5833,8 +5833,20 @@ fn draw_thread_card(
         );
     }
 
-    let unread_reserve = if thread.unread_count > 0 { 32.0 } else { 0.0 };
-    let max_prev_chars = (((text_right - text_left - unread_reserve) / 6.6).max(12.0)) as usize;
+    let badge_txt = if thread.unread_count > 99 {
+        "99+".into()
+    } else if thread.unread_count > 0 {
+        thread.unread_count.to_string()
+    } else {
+        String::new()
+    };
+    let bw = if badge_txt.is_empty() {
+        0.0
+    } else {
+        (badge_txt.len() as f32 * 6.8 + 12.0).max(20.0)
+    };
+    let unread_reserve = if bw > 0.0 { bw + 12.0 } else { 0.0 };
+    let max_prev_chars = (((text_right - text_left - unread_reserve) / 7.2).max(10.0)) as usize;
     let (preview_shown, preview_color) = if let Some(tp) = typing_preview {
         (truncate_chars(tp, max_prev_chars), p.accent)
     } else {
@@ -5856,12 +5868,6 @@ fn draw_thread_card(
     );
 
     if thread.unread_count > 0 {
-        let badge_txt = if thread.unread_count > 99 {
-            "99+".into()
-        } else {
-            thread.unread_count.to_string()
-        };
-        let bw = (badge_txt.len() as f32 * 6.5 + 10.0).max(18.0);
         let b_rect = Rect::from_center_size(
             Pos2::new(text_right - bw * 0.5, card_rect.min.y + 42.0),
             Vec2::new(bw, 18.0),
@@ -5950,7 +5956,7 @@ fn s3_fields(ui: &mut egui::Ui, cfg: &mut crate::config::S3EndpointConfig) {
 fn clean_preview_text(raw: &str, is_group: bool) -> String {
     let one_line: String = raw
         .chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
         .collect();
     let trimmed = one_line.trim();
     if trimmed.is_empty() {

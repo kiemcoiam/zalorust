@@ -19,6 +19,21 @@ pub struct TypingEvent {
     pub is_typing: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingReactionEvent {
+    pub thread_id: String,
+    pub is_group: bool,
+    pub target_msg_id: String,
+    pub target_cli_msg_id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub is_self: bool,
+    pub reaction_key: String,
+    pub emoji: String,
+    pub is_remove: bool,
+    pub ts_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreadInfo {
     pub id: String,
@@ -976,6 +991,175 @@ pub fn extract_typing_events(cmd: u16, payload: &Value) -> Vec<TypingEvent> {
     out
 }
 
+fn map_reaction_code(r_type: Option<i64>, r_icon: Option<&str>) -> (&'static str, &'static str) {
+    match r_type {
+        Some(5) => return ("heart", "❤️"),
+        Some(3) => return ("like", "👍"),
+        Some(0) => return ("haha", "😆"),
+        Some(1 | 32) => return ("wow", "😮"),
+        Some(2) => return ("sad", "😢"),
+        Some(4) => return ("angry", "😠"),
+        _ => {}
+    }
+    match r_icon.unwrap_or("").trim() {
+        "/-heart" | "❤️" | "❤" => ("heart", "❤️"),
+        "/-strong" | "👍" => ("like", "👍"),
+        ":>" | "😆" => ("haha", "😆"),
+        ":o" | "😮" => ("wow", "😮"),
+        ":-((" | "😢" => ("sad", "😢"),
+        ":-h" | "😠" => ("angry", "😠"),
+        _ => ("heart", "❤️"),
+    }
+}
+
+/// Extract real-time incoming reaction events (`reacts`, `reactGroups`, `chat.reaction`)
+/// from WebSocket frames (`cmd 612`, `613`, `601`, `501`, `521`, etc.).
+pub fn extract_ws_reactions(event: &WsEvent, own_uid: &str) -> Vec<IncomingReactionEvent> {
+    let root = event.payload.get("data").unwrap_or(&event.payload);
+    let mut out = Vec::new();
+
+    if let Some(arr) = root.get("reacts").and_then(Value::as_array) {
+        for item in arr {
+            parse_reaction_item(item, false, own_uid, &mut out);
+        }
+    }
+    if let Some(arr) = root.get("reactGroups").and_then(Value::as_array) {
+        for item in arr {
+            parse_reaction_item(item, true, own_uid, &mut out);
+        }
+    }
+    if let Some(arr) = root.get("reactions").and_then(Value::as_array) {
+        for item in arr {
+            parse_reaction_item(item, false, own_uid, &mut out);
+        }
+    }
+    for (cand, grp) in [
+        (root.get("msgs"), event.cmd == CMD_PUSH_MSG_GROUP || event.cmd == CMD_PULL_MSG_GROUP),
+        (root.get("groupMsgs"), true),
+        (root.get("messages"), false),
+    ] {
+        if let Some(arr) = cand.and_then(Value::as_array) {
+            for item in arr {
+                if item.get("msgType").and_then(Value::as_str) == Some("chat.reaction") {
+                    parse_reaction_item(item, grp, own_uid, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_reaction_item(
+    item: &Value,
+    default_group: bool,
+    own_uid: &str,
+    out: &mut Vec<IncomingReactionEvent>,
+) {
+    let outer = item.get("content");
+    let nested = outer.and_then(|c| c.get("params"));
+    let decoded_owned: Value;
+    let content = match nested.or(outer) {
+        Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
+            Ok(v) => {
+                decoded_owned = v;
+                &decoded_owned
+            }
+            Err(_) => return,
+        },
+        Some(v) => v,
+        None => return,
+    };
+
+    let r_type = content.get("rType").and_then(Value::as_i64);
+    let r_icon = content.get("rIcon").and_then(Value::as_str);
+    if r_type.is_none() && r_icon.is_none() {
+        return;
+    }
+    let is_remove = r_type == Some(-1) || r_icon == Some("/-remove");
+    let (reaction_key, emoji) = map_reaction_code(r_type, r_icon);
+
+    let Some(targets) = content.get("rMsg").and_then(Value::as_array) else {
+        return;
+    };
+    let uid_from = item
+        .get("uidFrom")
+        .and_then(value_as_string)
+        .unwrap_or_default();
+    let id_to = item
+        .get("idTo")
+        .or_else(|| item.get("msgKey"))
+        .and_then(value_as_string)
+        .unwrap_or_default();
+    let is_self = uid_from == "0" || (!own_uid.is_empty() && uid_from == own_uid);
+    let is_group = default_group || id_to.starts_with('g') || id_to.starts_with("group_");
+    let clean_to = id_to
+        .trim()
+        .trim_start_matches("group_")
+        .trim_start_matches('g')
+        .trim_start_matches('G')
+        .to_string();
+    let thread_id = if is_group || is_self {
+        if clean_to.is_empty() || clean_to == "0" {
+            uid_from.clone()
+        } else {
+            clean_to
+        }
+    } else if !uid_from.is_empty() && uid_from != "0" {
+        uid_from.clone()
+    } else {
+        clean_to
+    };
+    if thread_id.is_empty() {
+        return;
+    }
+
+    let sender_name = item
+        .get("dName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if is_self { "Bạn" } else { "" })
+        .to_string();
+    let ts_ms = item
+        .get("ts")
+        .and_then(value_as_string)
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or_else(|| now_ms() as i64);
+
+    for t in targets {
+        let g_id = t
+            .get("gMsgID")
+            .and_then(value_as_string)
+            .filter(|s| !s.is_empty() && s != "0")
+            .unwrap_or_default();
+        let c_id = t
+            .get("cMsgID")
+            .and_then(value_as_string)
+            .filter(|s| !s.is_empty() && s != "0")
+            .unwrap_or_default();
+        if g_id.is_empty() && c_id.is_empty() {
+            continue;
+        }
+        out.push(IncomingReactionEvent {
+            thread_id: thread_id.clone(),
+            is_group,
+            target_msg_id: g_id,
+            target_cli_msg_id: c_id,
+            sender_id: if is_self {
+                own_uid.to_string()
+            } else {
+                uid_from.clone()
+            },
+            sender_name: sender_name.clone(),
+            is_self,
+            reaction_key: reaction_key.to_string(),
+            emoji: emoji.to_string(),
+            is_remove,
+            ts_ms,
+        });
+    }
+}
+
 pub(crate) fn check_decrypted_error(dec: &Value) -> Result<()> {
     if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
         if code != 0 {
@@ -1737,5 +1921,39 @@ mod tests {
         assert_eq!(evs[0].thread_id, "222");
         assert_eq!(evs[0].uid, "222");
         assert!(evs[0].is_typing);
+
+        let react_ev = WsEvent {
+            cmd: 612,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "reacts": [{
+                        "uidFrom": "222",
+                        "idTo": "111",
+                        "dName": "An",
+                        "ts": "1700000900000",
+                        "content": "{\"rMsg\":[{\"gMsgID\":\"5001\",\"cMsgID\":\"9001\"}],\"rIcon\":\"/-heart\",\"rType\":5}"
+                    }],
+                    "reactGroups": [{
+                        "uidFrom": "333",
+                        "idTo": "999001",
+                        "dName": "Bình",
+                        "ts": "1700000901000",
+                        "content": "{\"rMsg\":[{\"gMsgID\":\"5002\",\"cMsgID\":\"9002\"}],\"rIcon\":\"/-strong\",\"rType\":3}"
+                    }]
+                }
+            }),
+        };
+        let reacts = extract_ws_reactions(&react_ev, "111");
+        assert_eq!(reacts.len(), 2);
+        assert_eq!(reacts[0].thread_id, "222");
+        assert_eq!(reacts[0].reaction_key, "heart");
+        assert_eq!(reacts[0].emoji, "❤️");
+        assert!(!reacts[0].is_group);
+        assert_eq!(reacts[1].thread_id, "999001");
+        assert!(reacts[1].is_group);
+        assert_eq!(reacts[1].reaction_key, "like");
+        assert_eq!(reacts[1].emoji, "👍");
     }
 }
