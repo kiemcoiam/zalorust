@@ -8,7 +8,80 @@ use egui::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccentChoice {
+    Auto,
+    TealBT,
+    Indigo,
+    Amber,
+    Rose,
+    Cobalt,
+    Emerald,
+}
+
+impl AccentChoice {
+    pub const ALL: &'static [AccentChoice] = &[
+        Self::Auto,
+        Self::TealBT,
+        Self::Indigo,
+        Self::Amber,
+        Self::Rose,
+        Self::Cobalt,
+        Self::Emerald,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "",
+            Self::TealBT => "teal_bt",
+            Self::Indigo => "indigo",
+            Self::Amber => "amber",
+            Self::Rose => "rose",
+            Self::Cobalt => "cobalt",
+            Self::Emerald => "emerald",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Theo giao diện",
+            Self::TealBT => "Ngọc lục bảo BT",
+            Self::Indigo => "Tím chàm",
+            Self::Amber => "Hổ phách ấm",
+            Self::Rose => "Hồng san hô",
+            Self::Cobalt => "Xanh lam",
+            Self::Emerald => "Xanh rêu",
+        }
+    }
+
+    pub fn color(self) -> Option<Color32> {
+        match self {
+            Self::Auto => None,
+            Self::TealBT => Some(Color32::from_rgb(13, 148, 136)),
+            Self::Indigo => Some(Color32::from_rgb(99, 102, 241)),
+            Self::Amber => Some(Color32::from_rgb(217, 119, 6)),
+            Self::Rose => Some(Color32::from_rgb(225, 29, 72)),
+            Self::Cobalt => Some(Color32::from_rgb(37, 99, 235)),
+            Self::Emerald => Some(Color32::from_rgb(21, 128, 61)),
+        }
+    }
+
+    pub fn from_id(s: &str) -> Self {
+        match s.trim() {
+            "teal_bt" => Self::TealBT,
+            "indigo" => Self::Indigo,
+            "amber" => Self::Amber,
+            "rose" => Self::Rose,
+            "cobalt" => Self::Cobalt,
+            "emerald" => Self::Emerald,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemePreset {
+    ZaloBTSignature,
+    ZaloBTNight,
     BookSepia,
     KindleStone,
     BookTea,
@@ -24,6 +97,8 @@ pub enum ThemePreset {
 
 impl ThemePreset {
     pub const ALL: &'static [ThemePreset] = &[
+        Self::ZaloBTSignature,
+        Self::ZaloBTNight,
         Self::BookSepia,
         Self::KindleStone,
         Self::BookTea,
@@ -39,6 +114,8 @@ impl ThemePreset {
 
     pub fn id(self) -> &'static str {
         match self {
+            Self::ZaloBTSignature => "zalobt_signature",
+            Self::ZaloBTNight => "zalobt_night",
             Self::BookSepia => "book_sepia",
             Self::KindleStone => "kindle_stone",
             Self::BookTea => "book_tea",
@@ -55,6 +132,8 @@ impl ThemePreset {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::ZaloBTSignature => "✨ ZaloBT Signature",
+            Self::ZaloBTNight => "🌙 ZaloBT Đêm Mực",
             Self::BookSepia => "📖 Đọc sách Sepia",
             Self::KindleStone => "📖 Giấy Kindle (E-Ink)",
             Self::BookTea => "📖 Trà xanh hộ nhãn",
@@ -72,12 +151,18 @@ impl ThemePreset {
     pub fn is_dark(self) -> bool {
         matches!(
             self,
-            Self::Dark | Self::ForestNight | Self::LavenderDusk | Self::CoffeeDark
+            Self::ZaloBTNight
+                | Self::Dark
+                | Self::ForestNight
+                | Self::LavenderDusk
+                | Self::CoffeeDark
         )
     }
 
     pub fn from_config(theme_id: &str, legacy_dark_mode: bool) -> Self {
         match theme_id.trim() {
+            "zalobt_signature" => Self::ZaloBTSignature,
+            "zalobt_night" => Self::ZaloBTNight,
             "book_sepia" => Self::BookSepia,
             "kindle_stone" => Self::KindleStone,
             "book_tea" => Self::BookTea,
@@ -91,9 +176,9 @@ impl ThemePreset {
             "lavender_dusk" => Self::LavenderDusk,
             _ => {
                 if legacy_dark_mode {
-                    Self::Dark
+                    Self::ZaloBTNight
                 } else {
-                    Self::BookSepia
+                    Self::ZaloBTSignature
                 }
             }
         }
@@ -145,6 +230,62 @@ pub struct Palette {
 impl Palette {
     pub fn for_preset(preset: ThemePreset) -> Self {
         match preset {
+            ThemePreset::ZaloBTSignature => Self {
+                dark: false,
+                nav_bg: Color32::from_rgb(20, 62, 74),
+                nav_active_bg: Color32::from_rgb(13, 122, 114),
+                nav_hover_bg: Color32::from_rgb(28, 82, 96),
+                sidebar_bg: Color32::from_rgb(220, 226, 224),
+                sidebar_selected: Color32::from_rgb(196, 214, 210),
+                sidebar_hover: Color32::from_rgb(210, 219, 216),
+                chat_bg: Color32::from_rgb(211, 218, 216),
+                surface_bg: Color32::from_rgb(226, 231, 229),
+                input_bg: Color32::from_rgb(216, 223, 220),
+                border: Color32::from_rgb(184, 196, 192),
+                text_primary: Color32::from_rgb(24, 38, 42),
+                text_secondary: Color32::from_rgb(66, 86, 90),
+                text_muted: Color32::from_rgb(100, 118, 122),
+                accent: Color32::from_rgb(13, 148, 136),
+                bubble_self_bg: Color32::from_rgb(190, 219, 214),
+                bubble_self_border: Color32::from_rgb(154, 196, 190),
+                bubble_self_text: Color32::from_rgb(18, 38, 38),
+                bubble_other_bg: Color32::from_rgb(230, 235, 233),
+                bubble_other_border: Color32::from_rgb(192, 204, 200),
+                bubble_other_text: Color32::from_rgb(24, 38, 42),
+                date_pill_bg: Color32::from_rgb(132, 150, 148),
+                date_pill_text: Color32::from_rgb(244, 248, 247),
+                badge_red: Color32::from_rgb(212, 68, 72),
+                online_green: Color32::from_rgb(24, 156, 108),
+                warn_amber: Color32::from_rgb(202, 126, 24),
+            },
+            ThemePreset::ZaloBTNight => Self {
+                dark: true,
+                nav_bg: Color32::from_rgb(14, 24, 32),
+                nav_active_bg: Color32::from_rgb(15, 118, 110),
+                nav_hover_bg: Color32::from_rgb(24, 42, 54),
+                sidebar_bg: Color32::from_rgb(21, 28, 36),
+                sidebar_selected: Color32::from_rgb(30, 48, 58),
+                sidebar_hover: Color32::from_rgb(27, 36, 46),
+                chat_bg: Color32::from_rgb(16, 22, 29),
+                surface_bg: Color32::from_rgb(24, 32, 41),
+                input_bg: Color32::from_rgb(30, 40, 51),
+                border: Color32::from_rgb(44, 58, 72),
+                text_primary: Color32::from_rgb(230, 238, 242),
+                text_secondary: Color32::from_rgb(164, 182, 194),
+                text_muted: Color32::from_rgb(116, 136, 150),
+                accent: Color32::from_rgb(20, 184, 166),
+                bubble_self_bg: Color32::from_rgb(22, 78, 86),
+                bubble_self_border: Color32::from_rgb(32, 112, 120),
+                bubble_self_text: Color32::from_rgb(236, 248, 248),
+                bubble_other_bg: Color32::from_rgb(29, 39, 50),
+                bubble_other_border: Color32::from_rgb(48, 62, 78),
+                bubble_other_text: Color32::from_rgb(228, 236, 242),
+                date_pill_bg: Color32::from_rgb(40, 54, 68),
+                date_pill_text: Color32::from_rgb(194, 210, 220),
+                badge_red: Color32::from_rgb(236, 86, 92),
+                online_green: Color32::from_rgb(52, 211, 153),
+                warn_amber: Color32::from_rgb(251, 191, 36),
+            },
             ThemePreset::BookSepia => Self {
                 dark: false,
                 nav_bg: Color32::from_rgb(92, 71, 56),
@@ -455,11 +596,41 @@ impl Palette {
             },
         }
     }
+    /// Harmonize accent color & sent-message bubble when user selects a custom personal accent.
+    pub fn with_accent(mut self, choice: AccentChoice) -> Self {
+        let Some(c) = choice.color() else {
+            return self;
+        };
+        let blend = |base: Color32, tint: Color32, alpha: f32| -> Color32 {
+            let inv = 1.0 - alpha;
+            Color32::from_rgb(
+                (f32::from(base.r()) * inv + f32::from(tint.r()) * alpha).round() as u8,
+                (f32::from(base.g()) * inv + f32::from(tint.g()) * alpha).round() as u8,
+                (f32::from(base.b()) * inv + f32::from(tint.b()) * alpha).round() as u8,
+            )
+        };
+        self.accent = c;
+        if self.dark {
+            self.bubble_self_bg = blend(self.surface_bg, c, 0.34);
+            self.bubble_self_border = blend(self.border, c, 0.50);
+            self.nav_active_bg = blend(self.nav_bg, c, 0.65);
+        } else {
+            self.bubble_self_bg = blend(self.chat_bg, c, 0.22);
+            self.bubble_self_border = blend(self.border, c, 0.38);
+            self.nav_active_bg = blend(self.nav_bg, c, 0.45);
+        }
+        self
+    }
 }
 
 /// Apply clean modern spacing, corner radii, scaled typography, and colors to `egui::Context`.
-pub fn apply_theme(ctx: &egui::Context, preset: ThemePreset, font_scale: f32) -> Palette {
-    let p = Palette::for_preset(preset);
+pub fn apply_theme(
+    ctx: &egui::Context,
+    preset: ThemePreset,
+    accent: AccentChoice,
+    font_scale: f32,
+) -> Palette {
+    let p = Palette::for_preset(preset).with_accent(accent);
     let dark = p.dark;
     let scale = font_scale.clamp(0.85, 1.3);
     let mut visuals = if dark { Visuals::dark() } else { Visuals::light() };

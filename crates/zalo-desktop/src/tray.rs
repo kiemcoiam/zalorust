@@ -20,7 +20,7 @@ impl TrayController {
     pub fn try_init(cc: &eframe::CreationContext<'_>, ctx: egui::Context) -> Option<Self> {
         let hwnd = extract_hwnd(cc);
         let menu = Menu::new();
-        let show_item = MenuItem::new("Mở ZaloRust", true, None);
+        let show_item = MenuItem::new("Mở ZaloBT", true, None);
         let hide_item = MenuItem::new("Ẩn xuống khay hệ thống", true, None);
         let quit_item = MenuItem::new("Thoát hoàn toàn", true, None);
 
@@ -31,7 +31,7 @@ impl TrayController {
         let icon = build_tray_icon(false)?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("ZaloRust")
+            .with_tooltip("ZaloBT")
             .with_icon(icon)
             .build()
             .ok()?;
@@ -113,9 +113,9 @@ impl TrayController {
             return;
         }
         let tooltip = if total_unread > 0 {
-            format!("ZaloRust — {total_unread} tin chưa đọc")
+            format!("ZaloBT — {total_unread} tin chưa đọc")
         } else {
-            "ZaloRust — Trực tuyến".into()
+            "ZaloBT — Trực tuyến".into()
         };
         let _ = self.tray.set_tooltip(Some(tooltip));
         if let Some(icon) = build_tray_icon(total_unread > 0) {
@@ -175,47 +175,30 @@ fn set_window_visible(_hwnd: isize, show: bool, visible: &AtomicBool, ctx: &egui
     }
 }
 
-/// Procedurally render a crisp 32x32 RGBA ZaloRust tray icon with optional unread red badge.
+/// Render the crisp 32x32 ZaloBT tray icon from assets/zalorust.ico with optional red unread dot.
 fn build_tray_icon(has_unread: bool) -> Option<Icon> {
-    const SIZE: u32 = 32;
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
+    const ICO_BYTES: &[u8] = include_bytes!("../../../assets/zalorust.ico");
+    let (w, h, mut rgba) = crate::decode_ico_png_entry(ICO_BYTES, 32)?;
 
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let idx = ((y * SIZE + x) * 4) as usize;
-            let dx = (x as f32) - 15.5;
-            let dy = (y as f32) - 15.5;
-            let inside_bg = dx.abs() <= 13.5 && dy.abs() <= 13.5 && (dx * dx + dy * dy) <= 17.5 * 17.5;
-            if inside_bg {
-                // Zalo-inspired crisp blue
-                rgba[idx] = 0;
-                rgba[idx + 1] = 104;
-                rgba[idx + 2] = 255;
-                rgba[idx + 3] = 255;
-
-                // Stylized white "Z" glyph
-                let top_bar = (8..=11).contains(&y) && (8..=23).contains(&x);
-                let bot_bar = (20..=23).contains(&y) && (8..=23).contains(&x);
-                let diag = (10..=21).contains(&y) && ((x as i32) + (y as i32) - 31).abs() <= 2;
-                if top_bar || bot_bar || diag {
-                    rgba[idx] = 255;
-                    rgba[idx + 1] = 255;
-                    rgba[idx + 2] = 255;
-                }
-            }
-
-            // Bright red notification badge in top-right corner when unread > 0
-            if has_unread {
-                let bdx = (x as f32) - 24.5;
-                let bdy = (y as f32) - 7.5;
+    // Bright red notification badge in top-right corner when unread > 0
+    if has_unread && w >= 16 && h >= 16 {
+        let cx = (w as f32) * 0.77;
+        let cy = (h as f32) * 0.23;
+        let outer_r = (w as f32) * 0.20;
+        let inner_r = (w as f32) * 0.16;
+        for y in 0..h {
+            for x in 0..w {
+                let bdx = (x as f32) - cx;
+                let bdy = (y as f32) - cy;
                 let dist2 = bdx * bdx + bdy * bdy;
-                if dist2 <= 6.2 * 6.2 {
+                let idx = ((y * w + x) * 4) as usize;
+                if dist2 <= outer_r * outer_r {
                     rgba[idx] = 255;
                     rgba[idx + 1] = 255;
                     rgba[idx + 2] = 255;
                     rgba[idx + 3] = 255;
                 }
-                if dist2 <= 5.0 * 5.0 {
+                if dist2 <= inner_r * inner_r {
                     rgba[idx] = 235;
                     rgba[idx + 1] = 52;
                     rgba[idx + 2] = 52;
@@ -225,5 +208,5 @@ fn build_tray_icon(has_unread: bool) -> Option<Icon> {
         }
     }
 
-    Icon::from_rgba(rgba, SIZE, SIZE).ok()
+    Icon::from_rgba(rgba, w, h).ok()
 }

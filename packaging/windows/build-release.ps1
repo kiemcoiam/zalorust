@@ -24,7 +24,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     }
 }
 
-Write-Host "=== Building ZaloRust v$Version (Release) ===" -ForegroundColor Cyan
+Write-Host "=== Building ZaloBT v$Version (Release) ===" -ForegroundColor Cyan
 cargo build --release -p zalo-desktop -p zalo-daemon
 if ($LASTEXITCODE -ne 0) {
     throw "Cargo release build failed with exit code $LASTEXITCODE"
@@ -46,7 +46,7 @@ Copy-Item $DesktopExe $StageDir
 Copy-Item $DaemonExe $StageDir
 if (Test-Path $IconFile) { Copy-Item $IconFile $StageDir }
 
-$PortableZip = Join-Path $DistDir "ZaloRust-Portable-$Version-x86_64.zip"
+$PortableZip = Join-Path $DistDir "ZaloBT-Portable-$Version-x86_64.zip"
 if (Test-Path $PortableZip) { Remove-Item -Force $PortableZip }
 Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $PortableZip -CompressionLevel Optimal
 Remove-Item -Recurse -Force $StageDir

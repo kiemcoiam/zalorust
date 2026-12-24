@@ -51,7 +51,7 @@ impl DesktopNotifier {
 fn send_os_toast(title: &str, body: &str) {
     use tauri_winrt_notification::{Duration as ToastDur, Sound, Toast};
     let _ = Toast::new(Toast::POWERSHELL_APP_ID)
-        .title(&format!("ZaloRust — {title}"))
+        .title(&format!("ZaloBT — {title}"))
         .text1(body)
         .sound(Some(Sound::Default))
         .duration(ToastDur::Short)

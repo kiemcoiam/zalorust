@@ -7,9 +7,9 @@
   #define MyAppVersion "0.1.0"
 #endif
 
-#define MyAppName "ZaloRust"
-#define MyAppPublisher "ZaloRust Project"
-#define MyAppURL "https://github.com/zalorust/zalorust"
+#define MyAppName "ZaloBT"
+#define MyAppPublisher "ZaloBT Personal Edition"
+#define MyAppURL "https://github.com/kiemcoiam/zalorust"
 #define MyAppExeName "zalo-desktop.exe"
 #define MyDaemonExeName "zalorust-daemon.exe"
 
@@ -28,7 +28,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\..\dist
-OutputBaseFilename=ZaloRust-Setup-{#MyAppVersion}-x86_64
+OutputBaseFilename=ZaloBT-Setup-{#MyAppVersion}-x86_64
 SetupIconFile=..\..\assets\zalorust.ico
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
@@ -45,8 +45,8 @@ MinVersion=10.0
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "Create a desktop shortcut for ZaloRust"; GroupDescription: "Additional options:"
-Name: "autostart"; Description: "Launch ZaloRust automatically when Windows starts"; GroupDescription: "Additional options:"; Flags: unchecked
+Name: "desktopicon"; Description: "Create a desktop shortcut for ZaloBT"; GroupDescription: "Additional options:"
+Name: "autostart"; Description: "Launch ZaloBT automatically when Windows starts"; GroupDescription: "Additional options:"; Flags: unchecked
 
 [Files]
 Source: "..\..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -59,10 +59,10 @@ Name: "{autoprograms}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\zalorust.ico"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ZaloRust"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ZaloBT"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Launch ZaloRust now"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Launch ZaloBT now"; Flags: nowait postinstall skipifsilent
 
 [Code]
 procedure StopRunningZaloRust();
@@ -98,7 +98,7 @@ begin
     if DirExists(DataDir) then
     begin
       Choice := MsgBox(
-        'Do you also want to delete all local ZaloRust data (message history, media cache, saved login session, and settings) at:' + #13#10 +
+        'Do you also want to delete all local ZaloBT data (message history, media cache, saved login session, and settings) at:' + #13#10 +
         DataDir + #13#10#13#10 +
         'Choose NO to keep your chat history for future reinstalls.',
         mbConfirmation,

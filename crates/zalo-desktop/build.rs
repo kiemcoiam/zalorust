@@ -8,16 +8,16 @@ fn main() {
         if ico_path.exists() {
             res.set_icon("../../assets/zalorust.ico");
         }
-        res.set("ProductName", "ZaloRust");
+        res.set("ProductName", "ZaloBT");
         res.set(
             "FileDescription",
-            "ZaloRust — Lightweight Pure-Rust Zalo PC Client & E2EE Archiver",
+            "ZaloBT — Bản cá nhân siêu nhẹ, Bảo mật & Lưu trữ E2EE",
         );
-        res.set("LegalCopyright", "ZaloRust Project (MIT OR Apache-2.0)");
+        res.set("LegalCopyright", "ZaloBT Personal Edition (MIT OR Apache-2.0)");
         res.set_manifest(
             r#"
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity type="win32" name="ZaloRust.Desktop" version="0.1.0.0" processorArchitecture="*" />
+  <assemblyIdentity type="win32" name="ZaloBT.Desktop" version="0.2.0.0" processorArchitecture="*" />
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

@@ -30,7 +30,7 @@ use crate::config::{AppConfig, StorageBackend};
 use crate::emoji::{self, TextSegment};
 use crate::notify::DesktopNotifier;
 use crate::phone_sync::PhoneSyncProgress;
-use crate::theme::{self, Palette, ThemePreset};
+use crate::theme::{self, AccentChoice, Palette, ThemePreset};
 use crate::tray::TrayController;
 use crate::updater::{self, UpdateInfo};
 use crate::worker::{spawn_worker, StickerPreview, UiCommand, WorkerEvent, WorkerHandle};
@@ -235,7 +235,7 @@ pub struct ZaloApp {
     settings_tab: SettingsTab,
     filter: ThreadFilter,
     config: AppConfig,
-    applied_theme_key: Option<(ThemePreset, i32)>,
+    applied_theme_key: Option<(ThemePreset, AccentChoice, i32)>,
     palette: Palette,
 
     logged_in: bool,
@@ -327,8 +327,9 @@ pub struct ZaloApp {
 impl ZaloApp {
     pub fn new(cc: &eframe::CreationContext<'_>, data_dir: PathBuf) -> Self {
         theme::install_vietnamese_fonts(&cc.egui_ctx);
-        let initial_preset = ThemePreset::BookSepia;
-        let palette = theme::apply_theme(&cc.egui_ctx, initial_preset, 1.0);
+        let initial_preset = ThemePreset::ZaloBTSignature;
+        let initial_accent = AccentChoice::Auto;
+        let palette = theme::apply_theme(&cc.egui_ctx, initial_preset, initial_accent, 1.0);
         let tray = TrayController::try_init(cc, cc.egui_ctx.clone());
         let worker = spawn_worker(data_dir, cc.egui_ctx.clone());
 
@@ -340,7 +341,7 @@ impl ZaloApp {
             settings_tab: SettingsTab::Appearance,
             filter: ThreadFilter::All,
             config: AppConfig::default(),
-            applied_theme_key: Some((initial_preset, 100)),
+            applied_theme_key: Some((initial_preset, initial_accent, 100)),
             palette,
             logged_in: false,
             display_name: String::new(),
@@ -432,12 +433,15 @@ impl ZaloApp {
 
     fn ensure_theme(&mut self, ctx: &egui::Context) {
         let preset = self.current_theme_preset();
+        let accent = AccentChoice::from_id(&self.config.desktop.accent_override);
         let key = (
             preset,
+            accent,
             (self.config.desktop.font_scale * 100.0).round() as i32,
         );
         if self.applied_theme_key != Some(key) {
-            self.palette = theme::apply_theme(ctx, preset, self.config.desktop.font_scale);
+            self.palette =
+                theme::apply_theme(ctx, preset, accent, self.config.desktop.font_scale);
             self.applied_theme_key = Some(key);
         }
     }
@@ -499,7 +503,7 @@ impl ZaloApp {
                             let focused = ctx.input(|i| i.focused);
                             if window_hidden || !focused {
                                 self.notifier.notify_incoming_message(
-                                    "ZaloRust — Phiên đăng nhập bị ngắt",
+                                    "ZaloBT — Phiên đăng nhập bị ngắt",
                                     &msg,
                                     self.config.desktop.enable_toast,
                                     false,
@@ -1091,10 +1095,42 @@ impl ZaloApp {
             .frame(rail_frame)
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
+                    // Personal ZaloBT monogram badge at top of Nav Rail
+                    let (bt_rect, bt_resp) =
+                        ui.allocate_exact_size(Vec2::new(38.0, 22.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        bt_rect,
+                        CornerRadius::same(7),
+                        p.accent,
+                    );
+                    ui.painter().text(
+                        bt_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "BT",
+                        egui::FontId::proportional(11.5),
+                        Color32::WHITE,
+                    );
+                    ui.painter().circle_filled(
+                        Pos2::new(bt_rect.max.x - 4.5, bt_rect.min.y + 4.5),
+                        2.6,
+                        Color32::from_rgb(251, 191, 36),
+                    );
+                    let tagline_tip = if self.config.desktop.personal_tagline.trim().is_empty() {
+                        format!("ZaloBT v{}", updater::CURRENT_VERSION)
+                    } else {
+                        format!(
+                            "ZaloBT v{} — {}",
+                            updater::CURRENT_VERSION,
+                            self.config.desktop.personal_tagline.trim()
+                        )
+                    };
+                    bt_resp.on_hover_text(tagline_tip);
+                    ui.add_space(10.0);
+
                     let (ava_rect, ava_resp) =
                         ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
                     let label_name = if self.display_name.is_empty() {
-                        "ZaloRust"
+                        "ZaloBT"
                     } else {
                         &self.display_name
                     };
@@ -1247,8 +1283,8 @@ impl ZaloApp {
                         ui.set_max_width(380.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new("ZaloRust")
-                                    .size(26.0)
+                                RichText::new("ZaloBT")
+                                    .size(28.0)
                                     .strong()
                                     .color(p.accent),
                             );
@@ -1260,13 +1296,12 @@ impl ZaloApp {
                                     .color(p.text_primary),
                             );
                             ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(
-                                    "Siêu nhẹ • Bảo vệ phiên bằng Windows DPAPI • Lưu trữ E2EE",
-                                )
-                                .small()
-                                .color(p.text_muted),
-                            );
+                            let qr_sub = if self.config.desktop.personal_tagline.trim().is_empty() {
+                                "Bản cá nhân siêu nhẹ • Bảo vệ phiên DPAPI • Lưu trữ E2EE"
+                            } else {
+                                self.config.desktop.personal_tagline.trim()
+                            };
+                            ui.label(RichText::new(qr_sub).small().color(p.text_muted));
                             ui.add_space(20.0);
 
                             let btn = Button::new(
@@ -1607,11 +1642,19 @@ impl ZaloApp {
                     ui.vertical_centered(|ui| {
                         ui.add_space(130.0);
                         ui.label(
-                            RichText::new("Chào mừng đến với ZaloRust")
-                                .size(22.0)
+                            RichText::new("Chào mừng đến với ZaloBT")
+                                .size(23.0)
                                 .strong()
-                                .color(p.text_primary),
+                                .color(p.accent),
                         );
+                        if !self.config.desktop.personal_tagline.trim().is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(self.config.desktop.personal_tagline.trim())
+                                    .italics()
+                                    .color(p.text_secondary),
+                            );
+                        }
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(
@@ -4720,6 +4763,83 @@ impl ZaloApp {
                                                 });
 
                                             ui.add_space(10.0);
+                                            ui.label(
+                                                RichText::new("Màu nhấn cá nhân (nút bấm, huy hiệu BT & bong bóng tin bạn gửi):")
+                                                    .strong(),
+                                            );
+                                            ui.add_space(4.0);
+                                            let cur_accent = AccentChoice::from_id(
+                                                &self.config.desktop.accent_override,
+                                            );
+                                            ui.horizontal_wrapped(|ui| {
+                                                for ac in AccentChoice::ALL {
+                                                    let active = cur_accent == *ac;
+                                                    let sw_col = ac.color().unwrap_or(p.accent);
+                                                    let fill = if active {
+                                                        sw_col
+                                                    } else {
+                                                        p.input_bg
+                                                    };
+                                                    let txt_col = if active {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        p.text_primary
+                                                    };
+                                                    let fr = Frame::new()
+                                                        .fill(fill)
+                                                        .stroke(Stroke::new(
+                                                            if active { 1.5_f32 } else { 1.0_f32 },
+                                                            if active { sw_col } else { p.border },
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(16))
+                                                        .inner_margin(Margin::symmetric(10, 5))
+                                                        .show(ui, |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                                let (sr, _) = ui.allocate_exact_size(
+                                                                    Vec2::splat(11.0),
+                                                                    Sense::hover(),
+                                                                );
+                                                                ui.painter().circle_filled(
+                                                                    sr.center(),
+                                                                    5.0,
+                                                                    if active { Color32::WHITE } else { sw_col },
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new(ac.label())
+                                                                        .size(12.0)
+                                                                        .color(txt_col),
+                                                                );
+                                                            });
+                                                        });
+                                                    let resp = ui
+                                                        .interact(
+                                                            fr.response.rect,
+                                                            Id::new(("accent_pill", ac.id())),
+                                                            Sense::click(),
+                                                        )
+                                                        .on_hover_cursor(CursorIcon::PointingHand);
+                                                    if resp.clicked() {
+                                                        self.config.desktop.accent_override =
+                                                            ac.id().to_string();
+                                                        self.ensure_theme(ctx);
+                                                    }
+                                                }
+                                            });
+
+                                            ui.add_space(10.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label("Chữ ký / Khẩu hiệu cá nhân:");
+                                                ui.add(
+                                                    TextEdit::singleline(
+                                                        &mut self.config.desktop.personal_tagline,
+                                                    )
+                                                    .desired_width(340.0)
+                                                    .hint_text("ZaloBT • Bản cá nhân siêu nhẹ & riêng tư"),
+                                                );
+                                            });
+
+                                            ui.add_space(10.0);
                                             ui.horizontal(|ui| {
                                                 ui.label("Cỡ chữ hiển thị:");
                                                 for (label, scale) in [
@@ -5313,7 +5433,7 @@ impl ZaloApp {
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(
-                                                        "Kéo trực tiếp lịch sử hội thoại & tin nhắn từ Zalo trên iPhone sang ZaloRust bằng giao thức mã hóa đầu cuối Curve25519 + XEdDSA + ChaCha20-Poly1305 thuần Rust.",
+                                                        "Kéo trực tiếp lịch sử hội thoại & tin nhắn từ Zalo trên iPhone sang ZaloBT bằng giao thức mã hóa đầu cuối Curve25519 + XEdDSA + ChaCha20-Poly1305 thuần Rust.",
                                                     )
                                                     .color(p.text_secondary),
                                                 )
@@ -5323,7 +5443,7 @@ impl ZaloApp {
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(
-                                                        "Cách dùng: 1) Đảm bảo ZaloRust đang Trực tuyến  •  2) Bấm nút 'Đồng bộ từ điện thoại' bên dưới  •  3) Mở Zalo trên iPhone và bấm 'Đồng bộ ngay' khi thông báo hiện lên.",
+                                                        "Cách dùng: 1) Đảm bảo ZaloBT đang Trực tuyến  •  2) Bấm nút 'Đồng bộ từ điện thoại' bên dưới  •  3) Mở Zalo trên iPhone và bấm 'Đồng bộ ngay' khi thông báo hiện lên.",
                                                     )
                                                     .small()
                                                     .color(p.text_muted),
@@ -5604,7 +5724,7 @@ impl ZaloApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "🎉 Có phiên bản mới ZaloRust v{} (hiện tại v{})!",
+                            "🎉 Có phiên bản mới ZaloBT v{} (hiện tại v{})!",
                             info.version,
                             updater::CURRENT_VERSION
                         ))
@@ -5673,7 +5793,7 @@ impl eframe::App for ZaloApp {
 
 fn session_expired_reason_vi(code: i64) -> String {
     match code {
-        3000 => "Tài khoản vừa đăng nhập trên trình duyệt Web hoặc thiết bị khác — phiên ZaloRust đã bị ngắt. Lịch sử tin nhắn vẫn được giữ nguyên.".into(),
+        3000 => "Tài khoản vừa đăng nhập trên trình duyệt Web hoặc thiết bị khác — phiên ZaloBT đã bị ngắt. Lịch sử tin nhắn vẫn được giữ nguyên.".into(),
         3003 => "Phiên đăng nhập Zalo đã bị thu hồi từ thiết bị khác. Hãy quét lại mã QR để kết nối tiếp.".into(),
         _ => format!(
             "Phiên Zalo đã hết hạn hoặc bị đăng xuất (mã {code}). Hãy bấm 'Đăng nhập lại bằng QR' để kết nối lại (lịch sử tin nhắn vẫn giữ nguyên)."

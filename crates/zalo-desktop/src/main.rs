@@ -116,7 +116,7 @@ fn main() -> Result<()> {
     // Default: Launch ultra-lightweight egui native desktop window
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(format!("ZaloRust v{} — Siêu nhẹ & Bảo lưu tin nhắn E2EE", updater::CURRENT_VERSION))
+            .with_title(format!("ZaloBT v{}", updater::CURRENT_VERSION))
             .with_inner_size([1140.0, 740.0])
             .with_min_inner_size([820.0, 540.0])
             .with_icon(Arc::new(build_window_icon())),
@@ -124,7 +124,7 @@ fn main() -> Result<()> {
     };
 
     eframe::run_native(
-        "ZaloRust",
+        "ZaloBT",
         options,
         Box::new(move |cc| Ok(Box::new(app::ZaloApp::new(cc, data_dir)))),
     )
@@ -132,35 +132,56 @@ fn main() -> Result<()> {
 }
 
 fn build_window_icon() -> egui::IconData {
-    const SIZE: u32 = 32;
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let idx = ((y * SIZE + x) * 4) as usize;
-            let dx = (x as f32) - 15.5;
-            let dy = (y as f32) - 15.5;
-            let inside = dx.abs() <= 13.5 && dy.abs() <= 13.5 && (dx * dx + dy * dy) <= 17.5 * 17.5;
-            if inside {
-                rgba[idx] = 0;
-                rgba[idx + 1] = 104;
-                rgba[idx + 2] = 255;
-                rgba[idx + 3] = 255;
-                let top_bar = (8..=11).contains(&y) && (8..=23).contains(&x);
-                let bot_bar = (20..=23).contains(&y) && (8..=23).contains(&x);
-                let diag = (10..=21).contains(&y) && ((x as i32) + (y as i32) - 31).abs() <= 2;
-                if top_bar || bot_bar || diag {
-                    rgba[idx] = 255;
-                    rgba[idx + 1] = 255;
-                    rgba[idx + 2] = 255;
-                }
+    // Decode the embedded 64x64 crisp anti-aliased "BT" PNG entry from assets/zalorust.ico
+    const ICO_BYTES: &[u8] = include_bytes!("../../../assets/zalorust.ico");
+    if let Some((w, h, rgba)) = decode_ico_png_entry(ICO_BYTES, 64)
+        .or_else(|| decode_ico_png_entry(ICO_BYTES, 32))
+    {
+        return egui::IconData {
+            rgba,
+            width: w,
+            height: h,
+        };
+    }
+    egui::IconData {
+        rgba: vec![13, 148, 136, 255],
+        width: 1,
+        height: 1,
+    }
+}
+
+pub(crate) fn decode_ico_png_entry(ico: &[u8], preferred_size: u8) -> Option<(u32, u32, Vec<u8>)> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let mut best: Option<(usize, usize)> = None;
+    for i in 0..count {
+        let base = 6 + i * 16;
+        if base + 16 > ico.len() {
+            break;
+        }
+        let w = ico[base];
+        let size = u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]])
+            as usize;
+        let offset = u32::from_le_bytes([
+            ico[base + 12],
+            ico[base + 13],
+            ico[base + 14],
+            ico[base + 15],
+        ]) as usize;
+        if offset + size <= ico.len() {
+            if w == preferred_size {
+                best = Some((offset, size));
+                break;
+            }
+            if best.is_none() {
+                best = Some((offset, size));
             }
         }
     }
-    egui::IconData {
-        rgba,
-        width: SIZE,
-        height: SIZE,
-    }
+    let (off, sz) = best?;
+    zalo_store::decode_rgba(&ico[off..off + sz]).ok()
 }
 
 /// 24/7 headless archiver mode for VPS / Mini PC (~15-20MB RAM).
