@@ -1,109 +1,91 @@
-# ZaloRust — Tài liệu Bàn giao & Lộ trình (Handoff cho chat mới)
+# ZaloBT — Bảo Thuận (formerly ZaloRust) — Tài liệu Bàn giao & Lộ trình
 
 > **Cập nhật:** 2026-12-24  
-> **Workspace:** `D:\APP\zalorust`  
-> **Dữ liệu test live hiện có:** `D:\APP\zalorust\test_data` (`session.dat` mã hóa DPAPI, `messages.db`, `media_cache`, `emoji_cache`, `config.toml` — **KHÔNG xóa `messages.db`**)  
-> **Toolchain:** `rustc 1.100.1` / `cargo 1.100.1` tại `%USERPROFILE%\.cargo\bin` (luôn prepend `$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"` trong PowerShell)
+> **Phiên bản mới nhất đã phát hành:** **ZaloBT — Bảo Thuận `v0.2.4`** (`https://github.com/kiemcoiam/zalorust/releases/tag/v0.2.4`)  
+> **GitHub Repository:** `https://github.com/kiemcoiam/zalorust` (nhánh `main`, đã xác thực `gh` CLI tài khoản `kiemcoiam`)  
+> **Workspace:** `D:\app\zalorust`  
+> **Dữ liệu người dùng đang chạy live:** `%LOCALAPPDATA%\zalorust\ZaloRust\data\` (`messages.db`: ~362.800 tin nhắn / 1.258 hội thoại, `session.dat` bọc DPAPI, `config.toml` đã kết nối Google Drive 5TB `ZaloRust_E2EE_Vault`, `media_cache`, `emoji_cache` — **TUYỆT ĐỐI KHÔNG xóa `messages.db` hoặc `D:\app\zalorust\test_data\messages.db`**)  
+> **Toolchain:** `rustc 1.100.1` / `cargo 1.100.1` tại `%USERPROFILE%\.cargo\bin` (luôn prepend `$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"` trong PowerShell 5.1)
 
 ---
 
-## 1. Trạng thái hiện tại — **Hoàn thành Phase 1 → Phase 4 / 5 (Sẵn sàng cho Phase 5 iOS SwiftUI)**
+## 1. Trạng thái hiện tại — **Hoàn thành Phase 1 → Phase 4 & Chuỗi nâng cấp ZaloBT (`v0.1.0` → `v0.2.4`)**
 
-- **Chất lượng build mới nhất (6 crates):**
+- **Chất lượng kiểm thử mới nhất (6 crates):**
   - `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings**
-  - `cargo test --workspace`: **55/55 unit tests PASS** (`zalo-proto`: 32, `zalo-sync`: 11, `zalo-desktop`: 7, `zalo-store`: 4, `zalo-daemon`: 1)
-  - `cargo check -p zalo-ffi`: **PASS sạch** (`zalo-proto`, `zalo-store`, `zalo-sync` giữ nguyên **0 phụ thuộc** vào `egui`, `eframe`, `tray-icon`, `windows-sys`).
-  - **Đo dung lượng Release (`opt-level = 3, lto = "thin", codegen-units = 1`):**
-    - `dist/ZaloRust-Setup-0.1.0-x86_64.exe` (Windows Installer chuẩn Inno Setup 6, không cần Admin, có Uninstall giữ/xóa dữ liệu): **9.99 MB**
-    - `dist/ZaloRust-Portable-0.1.0-x86_64.zip`: **11.02 MB** (+ `dist/SHA256SUMS.txt`)
+  - `cargo test --workspace`: **58/58 unit tests PASS** (`zalo-proto`: 33, `zalo-sync`: 11, `zalo-desktop`: 7, `zalo-store`: 6, `zalo-daemon`: 1)
+  - `cargo check -p zalo-ffi`: **PASS sạch** (`zalo-proto`, `zalo-store`, `zalo-sync` giữ nguyên **0 phụ thuộc** UI/Win32).
+  - **Hiệu năng đo thực tế bản Release:** RAM idle chỉ **~15–88 MB** ngay cả khi giữ **362.800+ tin nhắn** trong SQLite WAL + FTS5; khởi động < 2.5s CPU.
+  - **Phát hành tự động & Auto-Update SHA-256:** Đã nghiệm thu chạy thực tế thành công (`v0.1.1` → `v0.2.4`) qua GitHub Releases API (`https://api.github.com/repos/kiemcoiam/zalorust/releases/latest`), cài đặt im lặng bằng Inno Setup 6 (`ZaloBT-Setup-{version}-x86_64.exe`, giữ nguyên `AppId` và `%LocalAppData%\zalorust\ZaloRust\data` nên không bao giờ mất dữ liệu/phiên/Google Drive).
 
-### Tổng kết các năng lực đã triển khai xong ở Phase 1 + Phase 2
+### Lịch sử các phiên bản đã phát hành & nghiệm thu
 
-1. **`crates/zalo-proto` (Lõi giao thức Zalo Web/PC — 27 tests pass):**
-   - Mã hóa & bảo mật: AES-128/256-CBC, MD5 `signkey`, `ParamCipher v2`, `TrafficPacer` có jitter + `wait_batch()` chống ban.
-   - Xác thực & quản lý phiên:
-     - Đăng nhập QR thu đủ `Set-Cookie` (`zpw_sek`, `zpsid`), mọi request REST / multipart / WebSocket gửi chuẩn `Cookie: zpw_sek={sek}; _zlang=vi` + header `zpw_sek` + `Origin`/`Referer` trên danh sách host tin cậy (`*.chat.zalo.me`, `*.zdn.vn`, `*.zadn.vn`, `*.zaloapp.com`, `dlmd.me`, `zalo-api.com`).
-     - `Session::check_session_status()` gọi nhẹ `/api/social/profile/me-v2` phân biệt rõ `Valid` / `Expired` (`600`, `-102`) / `Unreachable` (lỗi mạng không xóa phiên oan).
-   - WebSocket nhị phân (`socket.rs`): AES-GCM, gzip/zlib, lưu con trỏ `lastActionId`, hỗ trợ `WsClientCmd::PullOlder { is_group }` (`cmd=510/511`), bắt `cmd=601 file_done`, **bắt sự kiện bị đá ra / đăng nhập nơi khác (`close code 3000`, `3003`, `1008`, `cmd=3000`, HTTP `401/403`, `error_code 600/-102`)** và tự probe `check_session_status()` sau khi rớt kết nối → dừng reconnect spam, phát `LinkStatus::AuthRejected`.
-   - Danh bạ, nhóm, tin nhắn & hành động đầy đủ (`chat.rs`, `group.rs`, `history.rs`):
-     - `get_friends` (`tt-profile-wpa.chat.zalo.me`), `get_all_groups` (`getlg/v4`) + `get_group_info` chia lô 15 ID (`getmg-v2`) + `sync_changed_groups`.
-     - Gửi tin 1-1 / nhóm (lưu `msgId` thật từ server qua `extract_sent_msg_id`), trả lời trích dẫn (`send_reply_message`), thả 6 biểu cảm Zalo (`send_reaction`), **thu hồi mọi người** (`/api/message/undo` & `/api/group/undomsg` kèm `visibility: 0`), **xóa chỉ phía tôi** (`/api/message/delete` & `/api/group/deletemsg` kèm `onlyMe: 1`), **ghim tin nhắn** (`GROUP_BOARD` & `FRIEND_BOARD`).
-     - **Bình chọn nhóm (Group Polls):** `get_poll_detail`, `vote_poll`, `create_poll`.
-     - **Sticker Zalo:** Bộ 24 sticker **Củ Hành** dùng ngay (`builtin_onion_stickers`), tìm kiếm sticker (`search_stickers`), ảnh tải trực tiếp từ CDN `api.zaloapp.com/api/emoticon/sticker/webpc`, gửi sticker (`send_sticker`).
-     - Phân giải phong phú mọi loại tin nhắn: `chat.photo`, `chat.gif`, `chat.doodle`, `chat.video.msg`, `chat.voice`, `chat.sticker`, `share.file`, `group.poll`, `chat.recommended`, `chat.location`, `quote`.
-   - Upload ảnh & tệp (`media.rs`):
-     - `upload_and_send_photo` (`photo_original/upload` → `photo_original/send`) & `upload_and_send_file` (`asyncfile/upload` + đồng bộ WS `cmd=601` → `asyncfile/msg`).
-     - Chunk `1 MiB`, `post_multipart_chunk` chuẩn RFC 7578 + clean `zpw_sek` cookie, `type=11` cho nhóm / `type=2` cho 1-1, MIME đúng theo đuôi ảnh, kèm `visibility: 0` & cờ HD cho nhóm.
-
-2. **`crates/zalo-store` (SQLite WAL + FTS5 + LRU Cache — 4 tests pass):**
-   - SQLite WAL + FTS5 tìm kiếm tiếng Việt không dấu, `unread_count`, Ghim/Tắt thông báo hội thoại, `list_thread_media`, Anti-Recall (`mark_message_recalled`), `add_reaction_local`, `sync_kv`, `pending_media_downloads`.
-   - `LruMediaCache` có trần dung lượng đĩa + phân vùng `thumbs/` tách riêng, sinh thumbnail WebP chất lượng tối ưu qua feature `lossy-webp` (có fallback thuần Rust cho iOS).
-
-3. **`crates/zalo-sync` (Kho lưu trữ E2EE 2 tầng — 3 tests pass):**
-   - Mã hóa đầu cuối **Argon2id + XChaCha20-Poly1305** (passphrase giữ trong RAM khi mở khóa Vault, không ghi đĩa).
-   - `BlobStore` 2 tầng: Local/NAS + S3 SigV4 thuần Rust (Cloudflare R2 / Backblaze B2 / VPS MinIO), `drain_pending_media_archive`, `importer.rs` quét lọc trùng ảnh Zalo PC cũ.
-
-4. **`crates/zalo-desktop` (Ứng dụng Windows PC `egui` — 5 tests pass):**
-   - Giao diện 3 cột chuẩn Zalo PC (chế độ **Sáng/Tối**, cỡ chữ **Nhỏ/Vừa/Lớn**, lưu `config.toml`), bảo mật `session.dat` & S3 secrets bằng **Windows DPAPI** (`secure_store.rs`).
-   - **Emoji màu Twemoji 72×72 PNG** cache cục bộ (`emoji.rs`) + Popover nổi gọn `368×360px` gồm 4 nhóm Emoji & tab Sticker Zalo (Củ Hành + tìm kiếm).
-   - **Bong bóng chat chuẩn:** Avatar bo tròn, Quote trích dẫn xếp dọc gọn (tên trên, nội dung dưới, không tràn/ép chữ), ảnh bấm mở Lightbox (Zoom, `←`/`→`, `Esc`, Sao chép ảnh, Mở ngoài, Lưu), poster video có nút Play + giới hạn tải chủ động 250MB, thẻ Bình chọn nhóm tương tác & modal Tạo bình chọn.
-   - **Menu thao tác tin nhắn đầy đủ** (chuột phải bất kỳ bong bóng nào hoặc bấm `⋯`): 6 cảm xúc màu, Trả lời, Chuyển tiếp, Sao chép chữ/ảnh/link, Mở link, Ghim tin (+ thanh tin ghim đầu chat), Xem/Mở/Lưu media, Sửa tin (thu hồi + gửi mới), Thu hồi với mọi người, Xóa chỉ ở phía tôi.
-   - **Dán ảnh `Ctrl+V` trên Windows:** Bắt rising-edge `Ctrl+V` qua Win32 `GetAsyncKeyState` (vượt qua hạn chế nuốt `Ctrl+V` của `egui-winit 0.31`), hỗ trợ cả ảnh chụp màn hình/Copy Image (`arboard`) lẫn file copy từ Windows Explorer (`CF_HDROP`), nhấn `Enter` gửi luôn ảnh preview + nút `📋 Dán ảnh`.
-   - **Phát hiện phiên bị đá ra / hết hạn:** Tự probe lúc khởi động + bắt WS close `3000/3003` + bắt mọi REST error `600/-102` → hiện **thanh cảnh báo đỏ nổi bật** + nút **`🔑 Đăng nhập lại bằng QR`** (1-click, giữ nguyên lịch sử SQLite) & **`↻ Kiểm tra lại`**.
-   - **Desktop chuẩn:** System Tray ẩn khay (close-to-tray, hiện số tin chưa đọc), Windows Toast Notification, 2 chế độ CLI `--daemon` và `--import-media`.
+| Phiên bản | Commit | Nội dung chính |
+|---|---|---|
+| `v0.1.1` | `39f7954` | Sửa bong bóng cuộc gọi (`sendBubbleMessage` → `📞 Cuộc gọi thoại/video`), trạng thái "Đang soạn tin..." 2 chiều, sửa lỗi Sync V2 `err=999` (dùng đúng raw `globalId`), bật mặc định Auto-Update GitHub. |
+| `v0.1.2` | `83f936b` | `insert_messages_batch` 1-transaction nhanh hơn 300 lần, gửi `cmd 592` đánh thức iPhone, tự cứu kẹt 25s (hết đứng 36%). |
+| `v0.1.3` | `bc90aad` | Chia lô 25 ID cho `/api/gid/decrypt`, `fetch_profiles_and_global_ids`, sửa căn trái/phải 1-1 & tự phục hồi người gửi trên 158k tin, kéo mới nhất trước. |
+| `v0.1.4` | `919b3a6` | Xóa sạch tin cũ ngay khi đổi hội thoại (`select_thread`), chống lẫn nội dung giữa các tab chat, ưu tiên `cmd_rx` (`biased;`), tự căn lề 1-1 đồng bộ <50ms lúc khởi động. |
+| `v0.1.5` | `f18a4f5` | Preview cột trái chuẩn Zalo PC (`Tên: nội dung` / `Bạn: nội dung`), nhận cảm xúc real-time qua WS (`reacts`/`reactGroups`/`chat.reaction`), tách khoảng cách badge chưa đọc. |
+| `v0.2.0` | `9d5bc1f` | Đổi thương hiệu sang **ZaloBT**, icon 5 cỡ `BT` Teal→Indigo (`assets/zalorust.ico`), 2 theme độc quyền (`✨ ZaloBT Signature`, `🌙 ZaloBT Đêm Mực`), chọn 7 màu nhấn cá nhân, khẩu hiệu riêng, huy hiệu `BT` trên Nav Rail. |
+| `v0.2.1` | `c873d27` | Thêm index `idx_messages_sender_id` + sửa bước chuẩn hóa người gửi (hết treo 3 phút khởi động làm đơ nút Đồng bộ điện thoại), emoji màu Twemoji PNG ngay trên tên hội thoại (`Em💕`) & preview, chỉ hiện preview cảm xúc khi có người thả vào tin của chính mình, thêm nút `⚡ Tải nhanh tin mới (Zalo Cloud)`. |
+| `v0.2.2` | `f51c3cd` | Phân trang khám phá hội thoại Sync V2 (tối đa 6 trang), **luôn gộp toàn bộ danh bạ bạn bè & nhóm** (sửa thiếu các chat 1-1 như `Duc Huynh`), đồng bộ 3 tầng siêu tốc (`30 tin mới nhất` → `90 ngày` → `cũ hơn`), thêm nút 1-click **`📱 Đồng bộ iPhone`** ngay trong từng khung chat + menu chuột phải, thêm `PRAGMA busy_timeout = 10000` & Windows Named Mutex chống vĩnh viễn `database is locked`. |
+| `v0.2.3` | `3a5b0e5` | **Dashboard cá nhân `ZaloBT — Bảo Thuận`** dạng Bento hiện đại (Hero Banner, 4 thẻ KPI, biểu đồ Top 6 hội thoại sôi nổi nhất bấm mở chat ngay, Điều khiển nhanh), tự tải tên thật & ảnh đại diện thật (`/api/social/profile/me-v2` — hết vòng tròn số `15`), hiển thị **trạng thái Online / Truy cập gần nhất** của người bên kia (`/api/social/profile/lastOnline`, chấm xanh lá trên avatar + tự làm mới mỗi 45s). |
+| `v0.2.4` | `56a8ca6` | **Ctrl+V / Kéo thả / Chọn nhiều ảnh & tệp chuẩn Zalo PC:** luôn xếp vào khay đính kèm xem trước trên ô soạn tin, chờ nhấn **Enter** hoặc bấm **Gửi** (không tự gửi luôn). **Album ảnh lưới chuẩn Zalo PC:** tự gom 2–12 ảnh gửi liên tiếp thành lưới 2×2 / 3 cột cắt vuông căn tâm không méo, bấm từng ảnh mở Lightbox lướt cả album. |
 
 ---
 
-### Tổng kết các năng lực đã triển khai xong ở Phase 3 + Phase 4
+## 2. Kiến trúc 6 crates hiện tại
 
-5. **`crates/zalo-daemon` & `deploy/` (VPS 24/7 Archiver + Docker Compose — 1 test pass):**
-   - Tách riêng binary headless `zalorust-daemon` **0 phụ thuộc GUI/X11/OpenGL** (tương thích 100% `session.dat`, `config.toml`, `messages.db` với Desktop; hỗ trợ đọc biến môi trường `ZALORUST_*`).
-   - Hỗ trợ `--login` (quét QR terminal lưu `session.dat` quyền `0600` rồi thoát), `--daemon` (hứng WS 24/7, dừng sạch khi `AuthRejected`, tự flush E2EE khi `SIGTERM`/`Ctrl+C`, cập nhật `/data/.heartbeat` cho Docker `HEALTHCHECK`), và `--import-media <dir>` (`--s3`, `--compress-webp`, `--webp-quality`, `--no-resume`, `--no-thumbs` + thanh tiến trình real-time).
-   - Bộ triển khai sẵn trong `deploy/Dockerfile`, `deploy/docker-compose.yml` (kèm profile `minio` tự tạo bucket), `deploy/.env.example`, `deploy/README.md`.
-
-6. **Nâng cấp `zalo-store`, `zalo-sync` & Desktop Auto-Sync E2EE:**
-   - `zalo-store`: thêm bảng `pulled_deltas` (tránh tải lại các batch delta cũ khi đồng bộ định kỳ) và `import_checkpoints` (resume tức thì ở mức O(1) khi import kho 50–60GB bị ngắt giữa chừng), cùng `convert_image_to_webp`.
-   - `zalo-sync`: thêm **OAuth2 PKCE (`oauth.rs`)**, **`OneDriveBlobStore` (`onedrive.rs`, Microsoft Graph v1.0 + chunked upload >4MB)**, **`GoogleDriveBlobStore` (`gdrive.rs`, Drive API v3 `drive.file` + resumable upload >4MB)**, và `AnyBlobStore` thống nhất 4 backend (`Local`, `OneDrive`, `GoogleDrive`, `S3`); nâng cấp `S3CompatibleStore::list_prefix` phân trang `ListObjectsV2`, `SyncEngine::pull_remote_messages` incremental O(new), và `import_folder_two_tier`.
-   - `zalo-proto`: thêm **Pure-Rust iOS Phone Sync V2** (`sync_v2_crypto.rs` Curve25519 + Signal XEdDSA + HKDF + ChaCha20-Poly1305, `sync_v2.rs` Protobuf `Sync2.Conversation`/`Sync2.Message` + giải nén `ruzstd`/`gzip`/`zlib` + `cmd 590/591/601` + `/api/gid/decrypt`) và lịch sử phân trang (`/api/preloadconvers/get-last-msgs`, `/api/cm/getrecentv2`, `/api/cm/getoldv2`).
-   - `zalo-desktop`: tổ chức lại Cài đặt thành **4 tab gọn gàng** (`🎨 Giao diện & Ứng dụng` với lưới 3 cột 11 theme đọc sách/dịu mắt, `☁ Kho E2EE & Đám mây` Google Drive/OneDrive 5TB/S3-R2, `📱 Đồng bộ Điện thoại` Pure-Rust Sync V2 kèm thanh tiến trình, `⬆ Cập nhật & Hệ thống`).
-
-7. **Đóng gói Windows Release, Auto-Update SHA-256 & CI/CD (Phase 4):**
-   - Nhúng multi-size `assets/zalorust.ico` + DPI-aware manifest qua `crates/zalo-desktop/build.rs` (`winresource`), tắt cửa sổ console đen trong bản release (`windows_subsystem = "windows"`, tự `AttachConsole` nếu truyền CLI flags).
-   - `crates/zalo-desktop/src/updater.rs`: kiểm tra bản mới qua GitHub Releases API hoặc JSON manifest riêng, **bắt buộc xác thực SHA-256** trước khi chạy trình cài đặt `/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS`.
-   - Đóng gói `packaging/windows/zalorust.iss` (Inno Setup không cần quyền Admin, cài vào `%LocalAppData%\Programs\ZaloRust`) + `packaging/windows/build-release.ps1` (build Portable `.zip` + Installer + `SHA256SUMS.txt`).
-   - CI/CD GitHub Actions: `.github/workflows/ci.yml` và `.github/workflows/release.yml` (tự build Windows Installer + Portable ZIP + Linux daemon + `SHA256SUMS.txt` khi push tag `v*`).
+1. **`crates/zalo-proto`** (33 tests): Giao thức Zalo Web/PC thuần Rust (QR login, AES-CBC/GCM, ParamCipher v2, `TrafficPacer`, WebSocket nhị phân + con trỏ `lastActionId`, phát hiện phiên hết hạn/bị đá `3000`/`600`, chat 1-1/nhóm, quote, 6 reaction + incoming WS reaction, thu hồi, xóa phía tôi, ghim, poll, sticker Củ Hành, upload ảnh/tệp multipart, cuộc gọi `sendBubbleMessage`, typing 2 chiều, `/api/social/profile/me-v2`, `/api/social/profile/lastOnline`, và **Pure-Rust iOS Phone Sync V2** Curve25519 + XEdDSA + ChaCha20-Poly1305 + zstd/gzip/zlib + Protobuf).
+2. **`crates/zalo-store`** (6 tests): SQLite WAL (`busy_timeout=10000`, index `idx_messages_thread_ts`, `idx_messages_unsynced`, `idx_messages_sender_id`) + FTS5 tiếng Việt không dấu + `insert_messages_batch` + `repair_synced_senders` + `LruMediaCache` (trần 2GB mặc định) + thumbnail WebP + truy vấn Dashboard (`top_threads_by_message_count`, `count_messages_since`, `media_vault_breakdown`).
+3. **`crates/zalo-sync`** (11 tests): Kho lưu trữ E2EE **Argon2id + XChaCha20-Poly1305** + khử trùng lặp BLAKE3, hỗ trợ 4 backend thống nhất (`AnyBlobStore`): **Google Drive 5TB** (OAuth2 PKCE + resumable upload), **OneDrive 5TB**, **S3/Cloudflare R2/MinIO**, và **Local/NAS**.
+4. **`crates/zalo-desktop`** (7 tests): Ứng dụng Windows PC `egui` mang thương hiệu **ZaloBT — Bảo Thuận** (single-instance Windows Named Mutex, System Tray, Toast, DPAPI, 13 theme dịu mắt + 7 màu nhấn, Dashboard Bento, Twemoji màu PNG, khay đính kèm nhiều ảnh/tệp chờ Enter, Album ảnh lưới, Lightbox, Phone Sync V2 toàn bộ & từng hội thoại, Auto-Update SHA-256).
+5. **`crates/zalo-daemon`** (1 test) + `deploy/`: Binary headless 24/7 cho VPS + Docker Compose + `--import-media` resume.
+6. **`crates/zalo-ffi`**: Lớp biên FFI sạch sẵn sàng cho iOS SwiftUI (`uniffi`), 0 phụ thuộc GUI/Win32.
 
 ---
 
-## 2. Việc cần làm tiếp theo (Phase 5 — iOS SwiftUI)
+## 3. Hạng mục gợi ý cho phiên làm việc tiếp theo (Backlog ưu tiên)
 
-1. Gắn `uniffi` vào `crates/zalo-ffi` sinh `ZaloCore.swift` + `XCFramework` (`aarch64-apple-ios`).
-2. Dựng ứng dụng SwiftUI tối giản đồng bộ lịch sử E2EE & tải ảnh on-demand từ R2/VPS (giữ cache iPhone < 500MB).
+1. **Nghiệm thu nhanh `v0.2.4` trên máy người dùng:**
+   - Kiểm tra **Ctrl+V / kéo thả nhiều ảnh & tệp** (xếp khay chờ Enter), **Album ảnh lưới**, **Dashboard ZaloBT — Bảo Thuận**, **chấm Online 1-1**, và **đồng bộ `Duc Huynh`** bằng nút `📱 Đồng bộ iPhone`.
+2. **Nâng cấp Kho E2EE Google Drive 5TB cho trải nghiệm "bật máy là tự sao lưu":**
+   - Tùy chọn **"Ghi nhớ mật khẩu Vault an toàn bằng Windows DPAPI"** (tự mở khóa Vault mỗi khi mở app, khỏi phải nhập lại mật khẩu sau mỗi lần cập nhật — hiện mới có `85` tin & `21` media lên Drive, còn `~362.700` tin & `124` media đang chờ đẩy).
+   - Chạy `run_full_vault_sync` ở nền bất đồng bộ (spawned task + chia lô nhỏ ~2.000 tin/nhịp) để đẩy lần đầu 362k tin lên Google Drive 5TB mà **không bao giờ làm chậm UI hay luồng chat**.
+3. **Chế độ Chống thu hồi tin nhắn (Anti-Recall hiển thị đẹp):**
+   - Khi đối phương thu hồi tin nhắn mới đến lúc ZaloBT đang online, tự gắn nhãn nhỏ `🚫 Đối phương đã thu hồi (bản gốc vẫn được lưu)` lên đúng bong bóng gốc mà vẫn giữ nguyên chữ/ảnh cũ để xem lại.
+4. **Hỗ trợ hiển thị ảnh/video & tinh chỉnh UX theo phản hồi thực tế:**
+   - Phát voice / preview video inline tốt hơn, tìm kiếm trong hội thoại hiện tại, gửi nhóm nhiều ảnh song song mượt hơn.
+5. **Tùy chọn mở rộng sau này:** Triển khai `zalo-daemon` 24/7 trên VPS (để tắt laptop cả tháng vẫn hứng đủ tin & ảnh trước khi link Zalo hết hạn) hoặc Phase 5 iOS SwiftUI nếu cần.
 
 ---
 
 ## 4. Nguyên tắc kỹ thuật bắt buộc (giữ xuyên suốt mọi chat)
-- Luôn ưu tiên **chất lượng cao nhất, ổn định, ít RAM/CPU, không phình ổ đĩa, an toàn tài khoản** (`TrafficPacer`, không spam reconnect khi bị đá ra, không lưu secret dạng plain text).
-- **Tách lớp nghiêm ngặt:** `zalo-proto`, `zalo-store`, `zalo-sync` tuyệt đối không phụ thuộc UI/Win32 (`cargo check -p zalo-ffi` luôn phải pass).
-- Mọi thay đổi đều phải vượt qua:
+
+- Luôn ưu tiên **chất lượng cao nhất, ổn định, ít RAM/CPU (~15–90MB), không phình ổ đĩa, an toàn tài khoản** (`TrafficPacer`, không spam reconnect, mọi secret & session bọc Windows DPAPI).
+- **Tuyệt đối không xóa** `%LOCALAPPDATA%\zalorust\ZaloRust\data\messages.db` và `D:\app\zalorust\test_data\messages.db`.
+- **Giữ nguyên đường dẫn dữ liệu** `ProjectDirs::from("vn", "zalorust", "ZaloRust")` và Inno Setup `AppId={{8E92D4A1-6C5F-4A2B-9E38-7B1F4D2A0C91}}` để mọi bản cập nhật ZaloBT giữ nguyên 100% dữ liệu/phiên/Google Drive.
+- **Tách lớp nghiêm ngặt:** `zalo-proto`, `zalo-store`, `zalo-sync` không phụ thuộc UI/Win32 (`cargo check -p zalo-ffi` luôn phải pass).
+- Mọi thay đổi trước khi phát hành phải vượt qua:
   - `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings)
   - `cargo test --workspace` (100% pass)
   - `cargo check -p zalo-ffi`
-- Khi kiểm tra chi tiết giao thức Zalo Web/PC, ưu tiên đối chiếu với chuẩn mã nguồn mở MIT/Apache-2.0 `ctdoteam1110/ctdozlite`.
-- Lưu ý Rust 1.100.1 lint: dùng `Stroke::new(1.0_f32, ...)` và `.is_multiple_of(...)`.
+- **PowerShell 5.1 & GitHub Release:** luôn prepend `$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"`, không dùng `&&`/`||`, dùng `--notes-file` UTF-8 cho `gh release create`, và kiểm tra `git status` đảm bảo không bao giờ đẩy `test_data/`, `dist/`, `target/`, `config.toml`, `session.dat`, `messages.db` lên repo public `kiemcoiam/zalorust`.
+- Lưu ý Rust `1.100.1`: dùng `Stroke::new(1.0_f32, ...)`, `.is_multiple_of(...)`, và tránh `collapsible_if`.
 
 ---
 
 ## 5. Prompt mẫu để copy sang chat mới làm tiếp
 
 ```text
-Đọc kỹ D:\APP\zalorust\ROADMAP.md và D:\APP\zalorust\Cargo.toml để nắm toàn bộ kiến trúc và tiến độ hiện tại của ZaloRust (đã xong Phase 2, 5 crate, 0 warning, 39/39 unit tests pass, `zalo-ffi` sạch).
+Đọc kỹ D:\app\zalorust\ROADMAP.md và D:\app\zalorust\Cargo.toml để nắm toàn bộ kiến trúc, lịch sử phiên bản và hiện trạng của **ZaloBT — Bảo Thuận** (đã phát hành tới `v0.2.4` trên https://github.com/kiemcoiam/zalorust, 6 crates, 0 warning clippy, 58/58 unit tests pass, `zalo-ffi` sạch, dữ liệu live ~362.800 tin nhắn / 1.258 hội thoại, đã kết nối Google Drive 5TB).
 
-Giữ nguyên toàn bộ nguyên tắc kỹ thuật trong ROADMAP.md (chất lượng cao nhất, ít RAM/CPU, không phình ổ đĩa, an toàn tài khoản, tách lớp sạch cho iOS `zalo-ffi`, mọi thay đổi đều 0 warning + test pass).
+Giữ nguyên toàn bộ nguyên tắc kỹ thuật trong ROADMAP.md (chất lượng cao nhất, ít RAM/CPU, không phình ổ đĩa, an toàn tài khoản, tách lớp sạch cho `zalo-ffi`, không bao giờ xóa `messages.db`, giữ nguyên `default_data_dir` & `AppId`, mọi thay đổi đều 0 warning + 100% test pass + phát hành GitHub Release để Auto-Update).
 
 Mục tiêu phiên mới:
-1. Nghiệm thu nhanh kết quả live test cuối Phase 2 (thanh báo hết phiên + QR 1-click, bong bóng Quote, Ctrl+V dán ảnh & gửi ảnh/file) và xử lý nếu còn lỗi nhỏ nào.
-2. Sau khi chốt Phase 2, build release đo hiệu năng và triển khai tiếp **Phase 3** (VPS 24/7 Archiver Daemon + Docker Compose + nâng cấp `--import-media` resume đẩy thẳng S3 + auto-sync định kỳ) rồi **Phase 4** (Windows Installer + Auto-Update).
+1. Nghiệm thu nhanh kết quả live test **ZaloBT — Bảo Thuận v0.2.4** (khay đính kèm Ctrl+V chờ Enter, Album ảnh lưới, Dashboard Bảo Thuận, trạng thái Online 1-1, đồng bộ iPhone cho `Duc Huynh`) và xử lý nếu còn điểm nhỏ nào.
+2. Tiếp tục các nâng cấp ưu tiên tiếp theo theo nhu cầu của mình (gợi ý sẵn trong mục 3 của ROADMAP.md: ghi nhớ khóa Vault E2EE bằng DPAPI + đẩy nền bất đồng bộ lên Google Drive 5TB, chống thu hồi giữ bản gốc có nhãn, tối ưu UX/media).
 
-Hãy xác nhận đã nắm đầy đủ hiện trạng và hỏi mình kết quả test live bản mới nhất trước khi code tiếp.
+Hãy xác nhận đã nắm đầy đủ hiện trạng và hỏi mình kết quả test live bản `v0.2.4` + muốn ưu tiên làm phần nào trước nhé.
 ```
