@@ -196,6 +196,8 @@ pub enum UiCommand {
     },
     CheckForUpdates,
     InstallUpdate(UpdateInfo),
+    LoadDashboardStats,
+    QueryPeerOnline(String),
     Logout,
 }
 
@@ -292,6 +294,23 @@ pub enum WorkerEvent {
         thread_id: String,
         sender_name: String,
         is_typing: bool,
+    },
+    OwnProfileUpdated {
+        display_name: String,
+        avatar_url: Option<String>,
+    },
+    PeerOnlineStatus {
+        thread_id: String,
+        is_online: bool,
+        label: String,
+    },
+    DashboardStatsLoaded {
+        top_threads: Vec<(String, String, bool, i64, i64)>,
+        vault_uploaded_media: i64,
+        vault_pending_media: i64,
+        vault_uploaded_bytes: i64,
+        vault_pending_bytes: i64,
+        today_messages: i64,
     },
 }
 
@@ -391,17 +410,27 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                 file_done_tx = Some(fd_tx);
                 ws_cmd_tx = Some(wcmd_tx);
 
-                // Background lightweight session probe so a session already kicked by Zalo Web
-                // is surfaced immediately on launch without blocking cached message reading.
+                // Background lightweight session probe + fetch real own display name & avatar photo
                 let probe_sess = session.clone();
                 let probe_tx = evt_tx.clone();
                 let probe_ctx = repaint_ctx.clone();
                 tokio::spawn(async move {
-                    if probe_sess.check_session_status().await == SessionStatus::Expired {
-                        let _ = probe_tx.send(WorkerEvent::WsStatus(LinkStatus::AuthRejected {
-                            code: 600,
-                        }));
-                        probe_ctx.request_repaint();
+                    match chat::get_my_profile(&probe_sess).await {
+                        Ok((name, avatar_url)) if !name.is_empty() || avatar_url.is_some() => {
+                            let _ = probe_tx.send(WorkerEvent::OwnProfileUpdated {
+                                display_name: name,
+                                avatar_url,
+                            });
+                            probe_ctx.request_repaint();
+                        }
+                        _ => {
+                            if probe_sess.check_session_status().await == SessionStatus::Expired {
+                                let _ = probe_tx.send(WorkerEvent::WsStatus(
+                                    LinkStatus::AuthRejected { code: 600 },
+                                ));
+                                probe_ctx.request_repaint();
+                            }
+                        }
                     }
                 });
 
@@ -588,6 +617,24 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                                         cursor_rx = Some(crx);
                                                         file_done_tx = Some(fd_tx);
                                                         ws_cmd_tx = Some(wcmd_tx);
+                                                        let prof_sess = session.clone();
+                                                        let prof_tx = evt_tx.clone();
+                                                        let prof_ctx = repaint_ctx.clone();
+                                                        tokio::spawn(async move {
+                                                            if let Ok((name, avatar_url)) =
+                                                                chat::get_my_profile(&prof_sess).await
+                                                            {
+                                                                if !name.is_empty() || avatar_url.is_some() {
+                                                                    let _ = prof_tx.send(
+                                                                        WorkerEvent::OwnProfileUpdated {
+                                                                            display_name: name,
+                                                                            avatar_url,
+                                                                        },
+                                                                    );
+                                                                    prof_ctx.request_repaint();
+                                                                }
+                                                            }
+                                                        });
                                                         sync_directory(&session, &store, &emit).await;
                                                         emit_stats(&store, &cache, &emit);
                                                     }
@@ -634,6 +681,31 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                     emit(WorkerEvent::ThreadsLoaded(threads));
                                 }
                                 emit_stats(&store, &cache, &emit);
+                                // Non-blocking peer online/last-active probe for 1-1 chats
+                                let is_group_tid = store
+                                    .list_threads(2000)
+                                    .ok()
+                                    .and_then(|v| v.into_iter().find(|t| t.id == tid))
+                                    .map(|t| t.is_group)
+                                    .unwrap_or(false);
+                                if !is_group_tid && session.is_logged_in() && tid != session.own_uid() {
+                                    let sess_clone = session.clone();
+                                    let tid_clone = tid.clone();
+                                    let tx_clone = evt_tx.clone();
+                                    let ctx_clone = repaint_ctx.clone();
+                                    tokio::spawn(async move {
+                                        if let Ok((is_online, label)) =
+                                            chat::get_user_online_status(&sess_clone, &tid_clone).await
+                                        {
+                                            let _ = tx_clone.send(WorkerEvent::PeerOnlineStatus {
+                                                thread_id: tid_clone,
+                                                is_online,
+                                                label,
+                                            });
+                                            ctx_clone.request_repaint();
+                                        }
+                                    });
+                                }
                             }
                             UiCommand::MarkThreadRead(tid) => {
                                 let _ = store.mark_thread_read(&tid);
@@ -2151,6 +2223,54 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                         }
                                         emit_stats(&store, &cache, &emit);
                                     }
+                                }
+                            }
+                            UiCommand::LoadDashboardStats => {
+                                let top_threads = store
+                                    .top_threads_by_message_count(6)
+                                    .unwrap_or_default();
+                                let (
+                                    vault_uploaded_media,
+                                    vault_pending_media,
+                                    vault_uploaded_bytes,
+                                    vault_pending_bytes,
+                                ) = store.media_vault_breakdown().unwrap_or_default();
+                                let start_of_day_ms = chrono::Local::now()
+                                    .date_naive()
+                                    .and_hms_opt(0, 0, 0)
+                                    .and_then(|dt| dt.and_local_timezone(chrono::Local).single())
+                                    .map(|dt| dt.timestamp_millis())
+                                    .unwrap_or(0);
+                                let today_messages = store
+                                    .count_messages_since(start_of_day_ms)
+                                    .unwrap_or(0);
+                                emit(WorkerEvent::DashboardStatsLoaded {
+                                    top_threads,
+                                    vault_uploaded_media,
+                                    vault_pending_media,
+                                    vault_uploaded_bytes,
+                                    vault_pending_bytes,
+                                    today_messages,
+                                });
+                                emit_stats(&store, &cache, &emit);
+                            }
+                            UiCommand::QueryPeerOnline(tid) => {
+                                if session.is_logged_in() && tid != session.own_uid() {
+                                    let sess_clone = session.clone();
+                                    let tx_clone = evt_tx.clone();
+                                    let ctx_clone = repaint_ctx.clone();
+                                    tokio::spawn(async move {
+                                        if let Ok((is_online, label)) =
+                                            chat::get_user_online_status(&sess_clone, &tid).await
+                                        {
+                                            let _ = tx_clone.send(WorkerEvent::PeerOnlineStatus {
+                                                thread_id: tid,
+                                                is_online,
+                                                label,
+                                            });
+                                            ctx_clone.request_repaint();
+                                        }
+                                    });
                                 }
                             }
                             UiCommand::Logout => {

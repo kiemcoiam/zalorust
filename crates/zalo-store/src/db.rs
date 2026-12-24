@@ -1193,6 +1193,78 @@ pub fn format_sidebar_preview(
         Ok(())
     }
 
+    /// Top conversations ranked by total stored messages (for personal Dashboard chart).
+    #[allow(clippy::type_complexity)]
+    pub fn top_threads_by_message_count(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(String, String, bool, i64, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.thread_id, COALESCE(t.name, m.thread_id), COALESCE(t.is_group, 0),
+                    COUNT(*) AS cnt, MAX(m.ts_ms) AS last_ts
+             FROM messages m
+             LEFT JOIN threads t ON t.id = m.thread_id
+             GROUP BY m.thread_id
+             ORDER BY cnt DESC
+             LIMIT ?1",
+        )?;
+        let rows: Vec<_> = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(rows)
+    }
+
+    /// Count messages received/sent since `since_ts_ms` (e.g. start of today).
+    pub fn count_messages_since(&self, since_ts_ms: i64) -> Result<i64> {
+        let cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE ts_ms >= ?1",
+            params![since_ts_ms],
+            |r| r.get(0),
+        )?;
+        Ok(cnt)
+    }
+
+    /// Return `(uploaded_count, pending_count, uploaded_bytes, pending_bytes)` across `media_blobs`.
+    pub fn media_vault_breakdown(&self) -> Result<(i64, i64, i64, i64)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT vault_status, COUNT(*), COALESCE(SUM(size_bytes), 0)
+             FROM media_blobs
+             GROUP BY vault_status",
+        )?;
+        let mut uploaded_cnt = 0i64;
+        let mut pending_cnt = 0i64;
+        let mut uploaded_bytes = 0i64;
+        let mut pending_bytes = 0i64;
+        for row in stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .filter_map(Result::ok)
+        {
+            if row.0 == "uploaded" {
+                uploaded_cnt += row.1;
+                uploaded_bytes += row.2;
+            } else {
+                pending_cnt += row.1;
+                pending_bytes += row.2;
+            }
+        }
+        Ok((uploaded_cnt, pending_cnt, uploaded_bytes, pending_bytes))
+    }
+
     pub fn stats(&self) -> Result<StoreStats> {
         let total_threads: i64 =
             self.conn

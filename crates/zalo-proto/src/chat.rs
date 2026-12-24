@@ -1160,6 +1160,119 @@ fn parse_reaction_item(
     }
 }
 
+/// Fetch the logged-in account's real display name & avatar URL via `/api/social/profile/me-v2`.
+pub async fn get_my_profile(sess: &Session) -> Result<(String, Option<String>)> {
+    if !sess.is_logged_in() {
+        return Ok((String::new(), None));
+    }
+    let body = json!({
+        "avatar_size": 240,
+        "imei": sess.imei,
+    });
+    let enc = sess.encoded_params(&body)?;
+    let url = format!(
+        "{}/api/social/profile/me-v2?{}&params={enc}&os=8",
+        sess.domains.profile.trim_end_matches('/'),
+        sess.common_params()
+    );
+    let raw = sess.get(&url).await?;
+    let dec = sess.maybe_decrypt(raw, sess.session_key_bytes());
+    check_decrypted_error(&dec)?;
+    let d = dec.get("data").unwrap_or(&dec);
+    let name = d
+        .get("displayName")
+        .or_else(|| d.get("zaloName"))
+        .or_else(|| d.get("username"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    let avatar = d
+        .get("avatar")
+        .or_else(|| d.get("avatar240"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("http"))
+        .map(str::to_string);
+    Ok((name, avatar))
+}
+
+/// Query `/api/social/profile/lastOnline` (`cmd 12090`) and return `(is_online, label)`
+/// matching Zalo PC's 5-minute active window and honoring the peer's `show_online_status` privacy setting.
+pub async fn get_user_online_status(sess: &Session, uid: &str) -> Result<(bool, String)> {
+    let uid = uid.trim();
+    if !sess.is_logged_in() || uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok((false, String::new()));
+    }
+    let body = json!({
+        "uid": uid,
+        "conv_type": 1,
+        "imei": sess.imei,
+    });
+    let enc = sess.encoded_params(&body)?;
+    let host = if sess.domains.profile.is_empty() {
+        "https://tt-profile-wpa.chat.zalo.me"
+    } else {
+        sess.domains.profile.trim_end_matches('/')
+    };
+    let url = format!(
+        "{host}/api/social/profile/lastOnline?{}&params={enc}",
+        sess.common_params()
+    );
+    let raw = sess.get(&url).await?;
+    let mut dec = sess.maybe_decrypt(raw, sess.session_key_bytes());
+    if let Some(d_str) = dec.get("data").and_then(Value::as_str) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(d_str.trim()) {
+            dec["data"] = parsed;
+        }
+    }
+    let d = dec
+        .pointer("/data/data")
+        .or_else(|| dec.get("data"))
+        .unwrap_or(&dec);
+    let show_online = d
+        .pointer("/settings/show_online_status")
+        .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
+        .unwrap_or(true);
+    if !show_online {
+        return Ok((false, String::new()));
+    }
+    let last_onl_raw = d
+        .get("lastOnline")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+        .unwrap_or(0);
+    if last_onl_raw <= 0 {
+        return Ok((false, String::new()));
+    }
+    let last_sec = if last_onl_raw > 10_000_000_000 {
+        last_onl_raw / 1000
+    } else {
+        last_onl_raw
+    };
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let diff_sec = (now_sec - last_sec).max(0);
+    if diff_sec <= 300 {
+        return Ok((true, "Đang hoạt động".into()));
+    }
+    let mins = diff_sec / 60;
+    if mins < 60 {
+        return Ok((false, format!("Truy cập {mins} phút trước")));
+    }
+    let hours = diff_sec / 3600;
+    if hours < 24 {
+        return Ok((false, format!("Truy cập {hours} giờ trước")));
+    }
+    let days = (diff_sec / 86400).min(7);
+    Ok((false, format!("Truy cập {days} ngày trước")))
+}
+
 pub(crate) fn check_decrypted_error(dec: &Value) -> Result<()> {
     if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
         if code != 0 {

@@ -43,6 +43,10 @@ fn default_data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("data"))
 }
 
+fn desktop_window_title() -> String {
+    format!("ZaloBT — Bảo Thuận v{}", updater::CURRENT_VERSION)
+}
+
 #[cfg(target_os = "windows")]
 struct SingleInstanceGuard(windows_sys::Win32::Foundation::HANDLE);
 
@@ -81,7 +85,7 @@ fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
     }
     // SAFETY: Standard Win32 error check immediately following CreateMutexW.
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        let title: Vec<u16> = OsStr::new(&format!("ZaloBT v{}", updater::CURRENT_VERSION))
+        let title: Vec<u16> = OsStr::new(&desktop_window_title())
             .encode_wide()
             .chain(Some(0))
             .collect();
@@ -187,7 +191,7 @@ fn main() -> Result<()> {
     // Default: Launch ultra-lightweight egui native desktop window
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(format!("ZaloBT v{}", updater::CURRENT_VERSION))
+            .with_title(desktop_window_title())
             .with_inner_size([1140.0, 740.0])
             .with_min_inner_size([820.0, 540.0])
             .with_icon(Arc::new(build_window_icon())),

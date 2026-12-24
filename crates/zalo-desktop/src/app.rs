@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, Local, TimeZone};
+use chrono::{Datelike, Local, TimeZone, Timelike};
 use egui::{
     Align, Align2, Button, Color32, ColorImage, CornerRadius, CursorIcon, Frame, Id, Key, Layout,
     Margin, OpenUrl, Pos2, Rect, RichText, Sense, Stroke, TextEdit, TextureHandle, TextureOptions,
@@ -97,6 +97,7 @@ impl EmojiCategory {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
+    Dashboard,
     Chat,
     VaultSettings,
 }
@@ -319,9 +320,18 @@ pub struct ZaloApp {
     phone_sync_progress: PhoneSyncProgress,
     phone_sync_limit: usize,
 
-    // 2-way real-time Typing Indicator state
+    // 2-way real-time Typing Indicator & Peer Online Status state
     typing_peers: HashMap<String, (String, Instant)>,
     last_typing_sent: Option<(String, Instant)>,
+    peer_online: HashMap<String, (bool, String, Instant)>,
+
+    // Personal ZaloBT (Bảo Thuận) Dashboard stats
+    dash_top_threads: Vec<(String, String, bool, i64, i64)>,
+    dash_vault_uploaded_media: i64,
+    dash_vault_pending_media: i64,
+    dash_vault_uploaded_bytes: i64,
+    dash_vault_pending_bytes: i64,
+    dash_today_messages: i64,
 }
 
 impl ZaloApp {
@@ -415,6 +425,27 @@ impl ZaloApp {
             phone_sync_limit: 150,
             typing_peers: HashMap::new(),
             last_typing_sent: None,
+            peer_online: HashMap::new(),
+            dash_top_threads: Vec::new(),
+            dash_vault_uploaded_media: 0,
+            dash_vault_pending_media: 0,
+            dash_vault_uploaded_bytes: 0,
+            dash_vault_pending_bytes: 0,
+            dash_today_messages: 0,
+        }
+    }
+
+    fn open_dashboard(&mut self) {
+        self.tab = ActiveTab::Dashboard;
+        let _ = self.worker.cmd_tx.send(UiCommand::LoadDashboardStats);
+    }
+
+    fn friendly_own_name(&self) -> &str {
+        let trimmed = self.display_name.trim();
+        if trimmed.is_empty() || trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            "Bảo Thuận"
+        } else {
+            trimmed
         }
     }
 
@@ -732,6 +763,41 @@ impl ZaloApp {
                     } else {
                         self.typing_peers.remove(&thread_id);
                     }
+                }
+                WorkerEvent::OwnProfileUpdated {
+                    display_name,
+                    avatar_url,
+                } => {
+                    if !display_name.trim().is_empty() {
+                        self.display_name = display_name;
+                    }
+                    if let Some(ref url) = avatar_url {
+                        let own_id = self.uid.clone();
+                        self.request_avatar_if_needed(&own_id, Some(url.as_str()));
+                    }
+                }
+                WorkerEvent::PeerOnlineStatus {
+                    thread_id,
+                    is_online,
+                    label,
+                } => {
+                    self.peer_online
+                        .insert(thread_id, (is_online, label, Instant::now()));
+                }
+                WorkerEvent::DashboardStatsLoaded {
+                    top_threads,
+                    vault_uploaded_media,
+                    vault_pending_media,
+                    vault_uploaded_bytes,
+                    vault_pending_bytes,
+                    today_messages,
+                } => {
+                    self.dash_top_threads = top_threads;
+                    self.dash_vault_uploaded_media = vault_uploaded_media;
+                    self.dash_vault_pending_media = vault_pending_media;
+                    self.dash_vault_uploaded_bytes = vault_uploaded_bytes;
+                    self.dash_vault_pending_bytes = vault_pending_bytes;
+                    self.dash_today_messages = today_messages;
                 }
             }
         }
@@ -1095,14 +1161,16 @@ impl ZaloApp {
             .frame(rail_frame)
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    // Personal ZaloBT monogram badge at top of Nav Rail
+                    // Personal ZaloBT (Bảo Thuận) monogram badge at top of Nav Rail -> opens Dashboard
                     let (bt_rect, bt_resp) =
-                        ui.allocate_exact_size(Vec2::new(38.0, 22.0), Sense::hover());
-                    ui.painter().rect_filled(
-                        bt_rect,
-                        CornerRadius::same(7),
-                        p.accent,
-                    );
+                        ui.allocate_exact_size(Vec2::new(40.0, 24.0), Sense::click());
+                    let bt_bg = if self.tab == ActiveTab::Dashboard || bt_resp.hovered() {
+                        p.accent.gamma_multiply(1.15)
+                    } else {
+                        p.accent
+                    };
+                    ui.painter()
+                        .rect_filled(bt_rect, CornerRadius::same(7), bt_bg);
                     ui.painter().text(
                         bt_rect.center(),
                         Align2::CENTER_CENTER,
@@ -1116,30 +1184,49 @@ impl ZaloApp {
                         Color32::from_rgb(251, 191, 36),
                     );
                     let tagline_tip = if self.config.desktop.personal_tagline.trim().is_empty() {
-                        format!("ZaloBT v{}", updater::CURRENT_VERSION)
+                        format!(
+                            "ZaloBT — Bảo Thuận (v{}) • Bấm để mở Dashboard cá nhân",
+                            updater::CURRENT_VERSION
+                        )
                     } else {
                         format!(
-                            "ZaloBT v{} — {}",
+                            "ZaloBT — Bảo Thuận (v{}) • {} • Bấm để mở Dashboard",
                             updater::CURRENT_VERSION,
                             self.config.desktop.personal_tagline.trim()
                         )
                     };
-                    bt_resp.on_hover_text(tagline_tip);
+                    if bt_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(tagline_tip)
+                        .clicked()
+                    {
+                        self.open_dashboard();
+                    }
                     ui.add_space(10.0);
 
                     let (ava_rect, ava_resp) =
-                        ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-                    let label_name = if self.display_name.is_empty() {
-                        "ZaloBT"
+                        ui.allocate_exact_size(Vec2::splat(42.0), Sense::click());
+                    let own_name = self.friendly_own_name().to_string();
+                    let ava_fallback = if self.display_name.trim().is_empty()
+                        || self.display_name.trim().bytes().all(|b| b.is_ascii_digit())
+                    {
+                        "Bảo Thuận"
                     } else {
-                        &self.display_name
+                        self.display_name.trim()
                     };
+                    if self.tab == ActiveTab::Dashboard {
+                        ui.painter().circle_stroke(
+                            ava_rect.center(),
+                            20.5,
+                            Stroke::new(2.2_f32, p.accent),
+                        );
+                    }
                     theme::draw_avatar(
                         ui,
                         ava_rect.center(),
-                        19.0,
+                        18.5,
                         &self.uid,
-                        label_name,
+                        ava_fallback,
                         false,
                         self.avatars.peek(&self.uid),
                         p.nav_bg,
@@ -1153,26 +1240,44 @@ impl ZaloApp {
                             LinkStatus::AuthRejected { .. } => p.badge_red,
                         };
                         let dot_pos = Pos2::new(ava_rect.max.x - 5.0, ava_rect.max.y - 5.0);
-                        ui.painter().circle_filled(dot_pos, 6.2, p.nav_bg);
-                        ui.painter().circle_filled(dot_pos, 4.6, dot_color);
+                        ui.painter().circle_filled(dot_pos, 6.0, p.nav_bg);
+                        ui.painter().circle_filled(dot_pos, 4.4, dot_color);
                     }
                     let status_tip = if self.logged_in {
-                        format!(
-                            "{} ({})",
-                            self.display_name,
-                            match self.ws_status {
-                                LinkStatus::Online => "Trực tuyến",
-                                LinkStatus::Connecting => "Đang kết nối...",
-                                LinkStatus::Reconnecting { .. } => "Đang kết nối lại...",
-                                LinkStatus::AuthRejected { .. } => "Phiên hết hạn",
-                            }
-                        )
+                        let state_vi = match self.ws_status {
+                            LinkStatus::Online => "Trực tuyến",
+                            LinkStatus::Connecting => "Đang kết nối...",
+                            LinkStatus::Reconnecting { .. } => "Đang kết nối lại...",
+                            LinkStatus::AuthRejected { .. } => "Phiên hết hạn",
+                        };
+                        format!("ZaloBT — Bảo Thuận • {own_name} ({state_vi})\nBấm để mở Bảng điều khiển cá nhân")
                     } else {
-                        "Chưa đăng nhập Zalo".into()
+                        "ZaloBT — Bảo Thuận • Bấm để xem Bảng điều khiển".into()
                     };
-                    ava_resp.on_hover_text(status_tip);
+                    if ava_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(status_tip)
+                        .clicked()
+                    {
+                        self.open_dashboard();
+                    }
 
-                    ui.add_space(18.0);
+                    ui.add_space(16.0);
+
+                    if theme::nav_rail_button(
+                        ui,
+                        "◈",
+                        "Dashboard ZaloBT — Bảo Thuận",
+                        self.tab == ActiveTab::Dashboard,
+                        0,
+                        &p,
+                    )
+                    .clicked()
+                    {
+                        self.open_dashboard();
+                    }
+
+                    ui.add_space(6.0);
 
                     if theme::nav_rail_button(
                         ui,
@@ -1466,12 +1571,19 @@ impl ZaloApp {
                                     avatar_requests.push((t.id.clone(), url.clone()));
                                 }
                                 let is_sel = self.selected_thread.as_deref() == Some(t.id.as_str());
+                                let peer_is_onl = !t.is_group
+                                    && self
+                                        .peer_online
+                                        .get(&t.id)
+                                        .map(|(onl, _, _)| *onl)
+                                        .unwrap_or(false);
                                 let resp = draw_thread_card(
                                     ui,
                                     t,
                                     is_sel,
                                     self.avatars.peek(&t.id),
                                     None,
+                                    peer_is_onl,
                                     &self.emoji_textures,
                                     &mut sidebar_emoji_reqs,
                                     &p,
@@ -1543,12 +1655,19 @@ impl ZaloApp {
                                             "✏ Đang soạn tin...".to_string()
                                         }
                                     });
+                                let peer_is_onl = !thread.is_group
+                                    && self
+                                        .peer_online
+                                        .get(&thread.id)
+                                        .map(|(onl, _, _)| *onl)
+                                        .unwrap_or(false);
                                 let resp = draw_thread_card(
                                     ui,
                                     thread,
                                     is_sel,
                                     self.avatars.peek(&thread.id),
                                     typing_preview.as_deref(),
+                                    peer_is_onl,
                                     &self.emoji_textures,
                                     &mut sidebar_emoji_reqs,
                                     &p,
@@ -1705,6 +1824,31 @@ impl ZaloApp {
                 self.request_avatar_if_needed(&tid, thread_avatar_url.as_deref());
                 self.handle_clipboard_and_drop(ctx, &tid, is_group);
 
+                // Periodically refresh 1-1 peer online status every 45s while viewing their chat
+                if !is_group && matches!(self.ws_status, LinkStatus::Online) {
+                    let needs_refresh = self
+                        .peer_online
+                        .get(&tid)
+                        .map(|(_, _, ts)| ts.elapsed() >= Duration::from_secs(45))
+                        .unwrap_or(false);
+                    if needs_refresh {
+                        if let Some(entry) = self.peer_online.get_mut(&tid) {
+                            entry.2 = Instant::now();
+                        }
+                        let _ = self
+                            .worker
+                            .cmd_tx
+                            .send(UiCommand::QueryPeerOnline(tid.clone()));
+                    }
+                }
+                let peer_online_info: Option<(bool, String)> = if !is_group {
+                    self.peer_online
+                        .get(&tid)
+                        .map(|(onl, lbl, _)| (*onl, lbl.clone()))
+                } else {
+                    None
+                };
+
                 // Thread Header (62px)
                 let header_frame = Frame::new()
                     .fill(p.surface_bg)
@@ -1727,6 +1871,16 @@ impl ZaloApp {
                                 self.avatars.peek(&tid),
                                 p.surface_bg,
                             );
+                            if peer_online_info
+                                .as_ref()
+                                .map(|(onl, _)| *onl)
+                                .unwrap_or(false)
+                            {
+                                let dot_pos =
+                                    Pos2::new(ava_r.max.x - 5.0, ava_r.max.y - 5.0);
+                                ui.painter().circle_filled(dot_pos, 6.2, p.surface_bg);
+                                ui.painter().circle_filled(dot_pos, 4.5, p.online_green);
+                            }
                             ui.add_space(6.0);
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
@@ -1788,6 +1942,32 @@ impl ZaloApp {
                                             .italics()
                                             .color(p.accent),
                                     );
+                                } else if let Some((true, ref lbl)) = peer_online_info {
+                                    let text = if lbl.is_empty() {
+                                        "● Đang hoạt động".to_string()
+                                    } else {
+                                        format!("● {lbl}")
+                                    };
+                                    ui.label(
+                                        RichText::new(text)
+                                            .small()
+                                            .strong()
+                                            .color(p.online_green),
+                                    );
+                                } else if let Some((false, ref lbl)) = peer_online_info {
+                                    if !lbl.is_empty() {
+                                        ui.label(
+                                            RichText::new(lbl)
+                                                .small()
+                                                .color(p.text_secondary),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new("Trò chuyện cá nhân")
+                                                .small()
+                                                .color(p.text_muted),
+                                        );
+                                    }
                                 } else {
                                     let sub = if is_group {
                                         "Nhóm trò chuyện"
@@ -5849,6 +6029,565 @@ impl ZaloApp {
                 });
         });
     }
+    fn render_dashboard_view(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+        let now_local = Local::now();
+        let hour = now_local.hour();
+        let greeting = if (5..12).contains(&hour) {
+            "Chào buổi sáng"
+        } else if (12..18).contains(&hour) {
+            "Chào buổi chiều"
+        } else {
+            "Chào buổi tối"
+        };
+        let own_name = self.friendly_own_name().to_string();
+        let time_label = now_local.format("%H:%M  •  %d/%m/%Y").to_string();
+        let tagline = if self.config.desktop.personal_tagline.trim().is_empty() {
+            "Không gian Zalo cá nhân siêu nhẹ, bảo mật E2EE & lưu trữ bền vững".to_string()
+        } else {
+            self.config.desktop.personal_tagline.trim().to_string()
+        };
+
+        let mut jump_thread: Option<String> = None;
+        let mut dash_emoji_reqs: Vec<String> = Vec::new();
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.chat_bg))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("zalobt_dashboard_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let pad = 28.0;
+                        let max_w = (ui.available_width() - pad * 2.0).clamp(580.0, 1020.0);
+                        ui.vertical_centered(|ui| {
+                            ui.set_width(max_w);
+                            ui.add_space(22.0);
+
+                            // ── 1. Hero Banner Card: ZaloBT — Bảo Thuận ──────────────────────
+                            let hero_bg = if p.dark {
+                                Color32::from_rgb(
+                                    p.surface_bg.r().saturating_add(6),
+                                    p.surface_bg.g().saturating_add(12),
+                                    p.surface_bg.b().saturating_add(16),
+                                )
+                            } else {
+                                p.surface_bg
+                            };
+                            Frame::new()
+                                .fill(hero_bg)
+                                .stroke(Stroke::new(1.2_f32, p.accent.gamma_multiply(0.45)))
+                                .corner_radius(CornerRadius::same(16))
+                                .inner_margin(Margin::symmetric(22, 18))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        // Big Personal Avatar with online ring
+                                        let (ava_r, _) = ui.allocate_exact_size(
+                                            Vec2::splat(64.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().circle_stroke(
+                                            ava_r.center(),
+                                            31.0,
+                                            Stroke::new(2.5_f32, p.accent),
+                                        );
+                                        theme::draw_avatar(
+                                            ui,
+                                            ava_r.center(),
+                                            28.0,
+                                            &self.uid,
+                                            &own_name,
+                                            false,
+                                            self.avatars.peek(&self.uid),
+                                            hero_bg,
+                                        );
+                                        let online_col = match &self.ws_status {
+                                            LinkStatus::Online => p.online_green,
+                                            LinkStatus::Connecting
+                                            | LinkStatus::Reconnecting { .. } => p.warn_amber,
+                                            LinkStatus::AuthRejected { .. } => p.badge_red,
+                                        };
+                                        let dot = Pos2::new(ava_r.max.x - 8.0, ava_r.max.y - 8.0);
+                                        ui.painter().circle_filled(dot, 8.0, hero_bg);
+                                        ui.painter().circle_filled(dot, 5.8, online_col);
+
+                                        ui.add_space(12.0);
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                Frame::new()
+                                                    .fill(p.accent)
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .inner_margin(Margin::symmetric(8, 2))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new("BT")
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(Color32::WHITE),
+                                                        );
+                                                    });
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new("ZaloBT — Bảo Thuận")
+                                                        .size(21.0)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                );
+                                                ui.add_space(6.0);
+                                                Frame::new()
+                                                    .fill(p.input_bg)
+                                                    .corner_radius(CornerRadius::same(10))
+                                                    .inner_margin(Margin::symmetric(8, 2))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "v{}",
+                                                                updater::CURRENT_VERSION
+                                                            ))
+                                                            .small()
+                                                            .strong()
+                                                            .color(p.accent),
+                                                        );
+                                                    });
+                                            });
+                                            ui.add_space(2.0);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{greeting}, {own_name} ✨  •  {time_label}"
+                                                ))
+                                                .size(13.5)
+                                                .color(p.text_secondary),
+                                            );
+                                            ui.label(
+                                                RichText::new(&tagline)
+                                                    .small()
+                                                    .color(p.text_muted),
+                                            );
+                                        });
+
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let chat_btn = Button::new(
+                                                    RichText::new("💬 Vào Trò chuyện")
+                                                        .color(Color32::WHITE)
+                                                        .strong(),
+                                                )
+                                                .fill(p.accent)
+                                                .corner_radius(CornerRadius::same(10))
+                                                .min_size(Vec2::new(148.0, 36.0));
+                                                if ui.add(chat_btn).clicked() {
+                                                    self.tab = ActiveTab::Chat;
+                                                }
+                                                ui.add_space(8.0);
+                                                let (st_txt, st_col) = match &self.ws_status {
+                                                    LinkStatus::Online => {
+                                                        ("● Trực tuyến", p.online_green)
+                                                    }
+                                                    LinkStatus::Connecting => {
+                                                        ("● Đang kết nối", p.warn_amber)
+                                                    }
+                                                    LinkStatus::Reconnecting { .. } => {
+                                                        ("● Kết nối lại", p.warn_amber)
+                                                    }
+                                                    LinkStatus::AuthRejected { .. } => {
+                                                        ("● Hết phiên", p.badge_red)
+                                                    }
+                                                };
+                                                Frame::new()
+                                                    .fill(p.input_bg)
+                                                    .corner_radius(CornerRadius::same(12))
+                                                    .inner_margin(Margin::symmetric(10, 5))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(st_txt)
+                                                                .small()
+                                                                .strong()
+                                                                .color(st_col),
+                                                        );
+                                                    });
+                                            },
+                                        );
+                                    });
+                                });
+
+                            ui.add_space(16.0);
+
+                            // ── 2. 4-Column Bento KPI Cards ──────────────────────────────────
+                            let synced_msgs = self
+                                .store_stats
+                                .total_messages
+                                .saturating_sub(self.store_stats.unsynced_messages)
+                                .max(0);
+                            let total_msgs = self.store_stats.total_messages.max(0);
+                            let drive_pct = if total_msgs > 0 {
+                                (synced_msgs as f32 / total_msgs as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let cache_mb =
+                                self.cache_stats.total_bytes as f64 / (1024.0 * 1024.0);
+                            let max_cache_mb = self.config.cache.max_disk_mb.max(1) as f64;
+                            let cache_pct = (cache_mb / max_cache_mb).clamp(0.0, 1.0) as f32;
+                            let thumb_mb =
+                                self.cache_stats.thumb_bytes as f64 / (1024.0 * 1024.0);
+
+                            ui.columns(4, |cols| {
+                                dashboard_kpi_card(
+                                    &mut cols[0],
+                                    &p,
+                                    "💬 Kho Tin nhắn",
+                                    &format_vi_int(total_msgs),
+                                    &format!(
+                                        "{} hội thoại  •  {} hôm nay",
+                                        format_vi_int(self.store_stats.total_threads),
+                                        format_vi_int(self.dash_today_messages)
+                                    ),
+                                    &format!(
+                                        "Chưa đọc: {}",
+                                        format_vi_int(self.store_stats.total_unread)
+                                    ),
+                                    p.accent,
+                                    None,
+                                );
+
+                                let vault_badge = if self.vault_unlocked {
+                                    "🔓 Đã mở khóa"
+                                } else {
+                                    "🔒 Đang khóa"
+                                };
+                                let cloud_label = match self.config.sync.effective_backend() {
+                                    StorageBackend::GoogleDrive => {
+                                        if !self.config.sync.gdrive.account_label.is_empty() {
+                                            format!(
+                                                "Google Drive • {}",
+                                                truncate_chars(
+                                                    &self.config.sync.gdrive.account_label,
+                                                    26
+                                                )
+                                            )
+                                        } else {
+                                            "Google Drive (5TB)".into()
+                                        }
+                                    }
+                                    StorageBackend::OneDrive => "OneDrive (5TB)".into(),
+                                    StorageBackend::S3 => "S3 / Cloudflare R2".into(),
+                                    StorageBackend::Local => "Kho cục bộ".into(),
+                                };
+                                dashboard_kpi_card(
+                                    &mut cols[1],
+                                    &p,
+                                    "☁ Kho E2EE Đám mây",
+                                    vault_badge,
+                                    &format!(
+                                        "Tin đã đẩy: {} / {}",
+                                        format_vi_int(synced_msgs),
+                                        format_vi_int(total_msgs)
+                                    ),
+                                    &format!(
+                                        "{cloud_label} • Media: {}/{}",
+                                        self.dash_vault_uploaded_media,
+                                        self.dash_vault_uploaded_media
+                                            + self.dash_vault_pending_media
+                                    ),
+                                    if self.vault_unlocked {
+                                        p.online_green
+                                    } else {
+                                        p.warn_amber
+                                    },
+                                    Some(drive_pct),
+                                );
+
+                                dashboard_kpi_card(
+                                    &mut cols[2],
+                                    &p,
+                                    "💾 Bộ nhớ đệm cục bộ",
+                                    &format!("{cache_mb:.1} MB"),
+                                    &format!(
+                                        "Trần {:.0} MB • {} tệp gốc",
+                                        max_cache_mb, self.cache_stats.file_count
+                                    ),
+                                    &format!(
+                                        "Thumb WebP: {thumb_mb:.2} MB ({} ảnh)",
+                                        self.cache_stats.thumb_count
+                                    ),
+                                    Color32::from_rgb(14, 165, 233),
+                                    Some(cache_pct),
+                                );
+
+                                let sync_headline = if self.phone_sync_progress.running {
+                                    format!(
+                                        "Đang chạy ({:.0}%)",
+                                        self.phone_sync_progress.progress * 100.0
+                                    )
+                                } else {
+                                    "Sẵn sàng".into()
+                                };
+                                dashboard_kpi_card(
+                                    &mut cols[3],
+                                    &p,
+                                    "🛡 Đồng bộ & An toàn",
+                                    &sync_headline,
+                                    &format!(
+                                        "Theme: {}",
+                                        truncate_chars(self.current_theme_preset().label(), 22)
+                                    ),
+                                    "DPAPI • Sync V2 • Auto-Update",
+                                    Color32::from_rgb(139, 92, 246),
+                                    if self.phone_sync_progress.running {
+                                        Some(self.phone_sync_progress.progress)
+                                    } else {
+                                        None
+                                    },
+                                );
+                            });
+
+                            ui.add_space(16.0);
+
+                            // ── 3. Bottom 2-Column Bento: Top Chats Chart + Quick Launchpad ──
+                            ui.columns(2, |cols| {
+                                // Left: Top 6 Most Active Conversations (Interactive Bar Chart)
+                                settings_card(
+                                    &mut cols[0],
+                                    &p,
+                                    "🏆 Top hội thoại sôi nổi nhất (bấm để mở ngay)",
+                                    |ui| {
+                                        if self.dash_top_threads.is_empty() {
+                                            ui.label(
+                                                RichText::new("Chưa có dữ liệu thống kê hội thoại.")
+                                                    .color(p.text_muted),
+                                            );
+                                        } else {
+                                            let max_cnt = self
+                                                .dash_top_threads
+                                                .first()
+                                                .map(|t| t.3.max(1))
+                                                .unwrap_or(1);
+                                            let bar_colors = [
+                                                p.accent,
+                                                Color32::from_rgb(59, 130, 246),
+                                                Color32::from_rgb(139, 92, 246),
+                                                Color32::from_rgb(236, 72, 153),
+                                                Color32::from_rgb(245, 158, 11),
+                                                Color32::from_rgb(16, 185, 129),
+                                            ];
+                                            for (idx, (tid, name, is_grp, cnt, _last_ts)) in
+                                                self.dash_top_threads.iter().enumerate()
+                                            {
+                                                let ratio = (*cnt as f32 / max_cnt as f32)
+                                                    .clamp(0.06, 1.0);
+                                                let bar_col = bar_colors[idx % bar_colors.len()];
+                                                let (row_rect, row_resp) = ui.allocate_exact_size(
+                                                    Vec2::new(ui.available_width(), 44.0),
+                                                    Sense::click(),
+                                                );
+                                                if row_resp.hovered() {
+                                                    ui.painter().rect_filled(
+                                                        row_rect,
+                                                        CornerRadius::same(8),
+                                                        p.sidebar_hover,
+                                                    );
+                                                }
+                                                let painter = ui.painter();
+                                                let tag = if *is_grp { "Nhóm" } else { "1-1" };
+                                                let name_pos = Pos2::new(
+                                                    row_rect.min.x + 8.0,
+                                                    row_rect.min.y + 5.0,
+                                                );
+                                                let title_disp = truncate_chars(name, 30);
+                                                paint_text_with_twemoji(
+                                                    painter,
+                                                    name_pos,
+                                                    &title_disp,
+                                                    13.0,
+                                                    p.text_primary,
+                                                    row_rect.max.x - 110.0,
+                                                    &self.emoji_textures,
+                                                    &mut dash_emoji_reqs,
+                                                );
+                                                painter.text(
+                                                    Pos2::new(
+                                                        row_rect.max.x - 8.0,
+                                                        row_rect.min.y + 6.0,
+                                                    ),
+                                                    Align2::RIGHT_TOP,
+                                                    format!("{} tin  •  {tag}", format_vi_int(*cnt)),
+                                                    egui::FontId::proportional(11.5),
+                                                    p.text_secondary,
+                                                );
+                                                // Proportional rounded bar
+                                                let track = Rect::from_min_max(
+                                                    Pos2::new(
+                                                        row_rect.min.x + 8.0,
+                                                        row_rect.max.y - 12.0,
+                                                    ),
+                                                    Pos2::new(
+                                                        row_rect.max.x - 8.0,
+                                                        row_rect.max.y - 5.0,
+                                                    ),
+                                                );
+                                                painter.rect_filled(
+                                                    track,
+                                                    CornerRadius::same(4),
+                                                    p.input_bg,
+                                                );
+                                                let fill_w = (track.width() * ratio).max(8.0);
+                                                let fill = Rect::from_min_size(
+                                                    track.min,
+                                                    Vec2::new(fill_w, track.height()),
+                                                );
+                                                painter.rect_filled(
+                                                    fill,
+                                                    CornerRadius::same(4),
+                                                    bar_col,
+                                                );
+                                                if row_resp
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    jump_thread = Some(tid.clone());
+                                                }
+                                                ui.add_space(3.0);
+                                            }
+                                        }
+                                    },
+                                );
+
+                                // Right: Quick Actions & System Health
+                                settings_card(
+                                    &mut cols[1],
+                                    &p,
+                                    "⚡ Điều khiển nhanh — ZaloBT",
+                                    |ui| {
+                                        let btn_w = ui.available_width();
+                                        let quick_btn = |ui: &mut egui::Ui,
+                                                         label: &str,
+                                                         accent_fill: bool|
+                                         -> egui::Response {
+                                            let b = Button::new(
+                                                RichText::new(label)
+                                                    .size(13.5)
+                                                    .color(if accent_fill {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        p.text_primary
+                                                    })
+                                                    .strong(),
+                                            )
+                                            .fill(if accent_fill { p.accent } else { p.input_bg })
+                                            .corner_radius(CornerRadius::same(10))
+                                            .min_size(Vec2::new(btn_w, 38.0));
+                                            ui.add(b)
+                                        };
+
+                                        if quick_btn(ui, "📱 Đồng bộ lịch sử từ iPhone (Sync V2)", true)
+                                            .clicked()
+                                        {
+                                            self.tab = ActiveTab::VaultSettings;
+                                            self.settings_tab = SettingsTab::PhoneSync;
+                                        }
+                                        ui.add_space(7.0);
+
+                                        if quick_btn(
+                                            ui,
+                                            "⚡ Tải nhanh tin mới nhất từ Zalo Cloud (2 giây)",
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.status_banner =
+                                                "Đang kéo tin mới nhất & cập nhật danh bạ từ Zalo Cloud..."
+                                                    .into();
+                                            let _ = self
+                                                .worker
+                                                .cmd_tx
+                                                .send(UiCommand::RefreshDirectory);
+                                        }
+                                        ui.add_space(7.0);
+
+                                        let vault_btn_txt = if self.vault_unlocked {
+                                            "☁ Đồng bộ E2EE lên Google Drive 5TB ngay"
+                                        } else {
+                                            "🔐 Mở khóa Kho E2EE & Google Drive 5TB"
+                                        };
+                                        if quick_btn(ui, vault_btn_txt, false).clicked() {
+                                            if self.vault_unlocked {
+                                                let _ = self.worker.cmd_tx.send(UiCommand::SyncNow);
+                                            } else {
+                                                self.tab = ActiveTab::VaultSettings;
+                                                self.settings_tab = SettingsTab::CloudVault;
+                                            }
+                                        }
+                                        ui.add_space(7.0);
+
+                                        if quick_btn(
+                                            ui,
+                                            &format!(
+                                                "🎨 Đổi giao diện (đang dùng: {})",
+                                                self.current_theme_preset().label()
+                                            ),
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            let next = self.current_theme_preset().next();
+                                            self.set_theme_preset(ctx, next);
+                                            let _ = self.worker.cmd_tx.send(UiCommand::SaveConfig(
+                                                Box::new(self.config.clone()),
+                                            ));
+                                        }
+                                        ui.add_space(7.0);
+
+                                        if quick_btn(ui, "↻ Làm mới số liệu Dashboard", false)
+                                            .clicked()
+                                        {
+                                            let _ = self
+                                                .worker
+                                                .cmd_tx
+                                                .send(UiCommand::LoadDashboardStats);
+                                        }
+
+                                        ui.add_space(10.0);
+                                        ui.separator();
+                                        ui.add_space(6.0);
+                                        let media_up_mb = self.dash_vault_uploaded_bytes as f64
+                                            / (1024.0 * 1024.0);
+                                        let media_pend_mb = self.dash_vault_pending_bytes as f64
+                                            / (1024.0 * 1024.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Media kho E2EE: {:.1} MB đã lên Drive • {:.1} MB chờ đẩy",
+                                                media_up_mb, media_pend_mb
+                                            ))
+                                            .small()
+                                            .color(p.text_muted),
+                                        );
+                                        if let Some(ref summary) = self.last_sync_summary {
+                                            ui.label(
+                                                RichText::new(summary)
+                                                    .small()
+                                                    .color(p.online_green),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+
+                            ui.add_space(24.0);
+                        });
+                    });
+            });
+
+        for cp in dash_emoji_reqs {
+            self.ensure_emoji_requested(&cp);
+        }
+        if let Some(tid) = jump_thread {
+            self.tab = ActiveTab::Chat;
+            self.select_thread(tid);
+        }
+    }
+
     fn render_update_banner(&mut self, ctx: &egui::Context) {
         let Some(info) = self.available_update.clone() else {
             return;
@@ -5922,6 +6661,7 @@ impl eframe::App for ZaloApp {
         self.render_update_banner(ctx);
 
         match self.tab {
+            ActiveTab::Dashboard => self.render_dashboard_view(ctx),
             ActiveTab::Chat => {
                 if self.logged_in {
                     self.render_chat_view(ctx);
@@ -6093,6 +6833,7 @@ fn draw_thread_card(
     selected: bool,
     avatar_tex: Option<&TextureHandle>,
     typing_preview: Option<&str>,
+    peer_is_online: bool,
     emoji_textures: &HashMap<String, TextureHandle>,
     emoji_reqs: &mut Vec<String>,
     p: &Palette,
@@ -6113,6 +6854,11 @@ fn draw_thread_card(
         .rect_filled(card_rect, CornerRadius::same(10), bg);
 
     let ava_center = Pos2::new(card_rect.min.x + 28.0, card_rect.center().y);
+    let ava_ring_bg = if selected {
+        p.sidebar_selected
+    } else {
+        p.sidebar_bg
+    };
     theme::draw_avatar(
         ui,
         ava_center,
@@ -6121,12 +6867,13 @@ fn draw_thread_card(
         &thread.name,
         thread.is_group,
         avatar_tex,
-        if selected {
-            p.sidebar_selected
-        } else {
-            p.sidebar_bg
-        },
+        ava_ring_bg,
     );
+    if peer_is_online && !thread.is_group {
+        let dot = Pos2::new(ava_center.x + 14.0, ava_center.y + 14.0);
+        ui.painter().circle_filled(dot, 5.8, ava_ring_bg);
+        ui.painter().circle_filled(dot, 4.2, p.online_green);
+    }
 
     let painter = ui.painter();
     let text_left = card_rect.min.x + 58.0;
@@ -6238,6 +6985,72 @@ fn draw_date_divider(ui: &mut egui::Ui, label: &str, p: &Palette) {
             });
     });
     ui.add_space(6.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dashboard_kpi_card(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    title: &str,
+    big_value: &str,
+    sub1: &str,
+    sub2: &str,
+    accent: Color32,
+    progress: Option<f32>,
+) {
+    Frame::new()
+        .fill(p.surface_bg)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(112.0);
+            ui.label(RichText::new(title).small().strong().color(p.text_muted));
+            ui.add_space(6.0);
+            ui.label(RichText::new(big_value).size(22.0).strong().color(accent));
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(RichText::new(sub1).small().color(p.text_primary)).truncate(),
+            );
+            ui.add(
+                egui::Label::new(RichText::new(sub2).small().color(p.text_muted)).truncate(),
+            );
+            if let Some(frac) = progress {
+                ui.add_space(6.0);
+                let (r, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 6.0),
+                    Sense::hover(),
+                );
+                ui.painter()
+                    .rect_filled(r, CornerRadius::same(3), p.input_bg);
+                let fill_w = (r.width() * frac.clamp(0.0, 1.0)).max(if frac > 0.0 { 4.0 } else { 0.0 });
+                if fill_w > 0.0 {
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(r.min, Vec2::new(fill_w, r.height())),
+                        CornerRadius::same(3),
+                        accent,
+                    );
+                }
+            }
+        });
+}
+
+fn format_vi_int(n: i64) -> String {
+    let neg = n < 0;
+    let s = n.unsigned_abs().to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3 + 1);
+    if neg {
+        out.push('-');
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push('.');
+        }
+        out.push(b as char);
+    }
+    out
 }
 
 fn settings_card(
