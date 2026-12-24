@@ -24,6 +24,7 @@ pub const CMD_SYNC_MOBILE_WAKE_UP: u16 = 592;
 pub const SYNC_DISPOSE_USER_CANCEL: u8 = 0;
 pub const SYNC_DISPOSE_SUCCESS: u8 = 1;
 pub const SYNC_DISPOSE_ERROR: u8 = 2;
+pub const SYNC_DISPOSE_OUTDATED: u8 = 3;
 
 pub const SYNC2_MAX_QUERIES_PER_REQUEST: usize = 25;
 pub const SYNC2_MAX_TS_RANGE_END: i64 = 9_007_199_254_740_991;

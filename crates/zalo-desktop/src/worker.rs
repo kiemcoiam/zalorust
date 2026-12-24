@@ -423,7 +423,7 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                 }
             }
 
-            let mut archive_ticker = tokio::time::interval(Duration::from_secs(10));
+            let mut archive_ticker = tokio::time::interval(Duration::from_secs(5));
             archive_ticker.tick().await;
             let mut last_auto_sync = Instant::now();
             let mut last_update_check = Instant::now();
@@ -2274,6 +2274,19 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                     }
 
                     _ = archive_ticker.tick() => {
+                        // Watchdog tick for Phone Sync V2 (auto-wakeup cmd 592 + 25s stall recovery)
+                        if phone_sync.is_running() {
+                            if let Some(prog) =
+                                phone_sync.tick(&session, &store, &ws_cmd_tx).await
+                            {
+                                emit(WorkerEvent::PhoneSyncUpdated(prog));
+                                if let Ok(threads) = store.list_threads(300) {
+                                    emit(WorkerEvent::ThreadsLoaded(threads));
+                                }
+                                emit_stats(&store, &cache, &emit);
+                            }
+                        }
+
                         // Periodic background auto-update check every 2 hours
                         if config.desktop.auto_check_updates
                             && !config.desktop.update_manifest_url.trim().is_empty()

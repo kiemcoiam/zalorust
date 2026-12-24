@@ -4,24 +4,29 @@
 //! 1. Persistent Curve25519 identity key (DPAPI-sealed in `sync_kv`) + fresh ephemeral key per run
 //! 2. Conversation discovery (`cmd 590`, `req.type = "conversation"`)
 //! 3. Batched message retrieval (`cmd 590`, `req.type = "message"`, 25 partitions/batch, newest first)
-//! 4. Inbound `cmd 601` (`transfer_sync2`) control events, `batchType=2` metadata decryption,
-//!    out-of-order `batchType=1` queueing, pure-Rust zstd/gzip/zlib decompression & protobuf decoding
-//! 5. Clean session disposal (`cmd 591`) on completion, cancel, or error so the phone never hangs.
+//!    with incremental `from_ts` resume for heavy threads already synced locally
+//! 4. Inbound `cmd 601/603` (`transfer_sync2`) control events, `batchType=2` metadata decryption,
+//!    out-of-order `batchType=1` queueing + `idx` completion tracking, pure-Rust zstd/gzip/zlib
+//!    decompression & protobuf decoding, and single-transaction SQLite batch inserts
+//! 5. Automatic `cmd 592` (`mobileWakeUp`) & bounded 25s stall recovery so sync never hangs,
+//!    plus clean session disposal (`cmd 591`) on completion, cancel, or error.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::Value;
 use tokio::sync::mpsc as tokio_mpsc;
 use zalo_proto::sync_v2::{
-    self, build_sync_ack_delete_body, build_sync_v2_ws_request,
+    build_mobile_wakeup_body, build_sync_ack_delete_body, build_sync_v2_ws_request,
     collect_unresolved_global_ids_in_chunk, collect_unresolved_global_ids_in_convs,
     decode_sync2_conversation_chunk, decode_sync2_message_chunk, decompress_sync_payload_bounded,
     decrypt_global_noise_ids, extract_sync_control_events, normalize_partition_id, random_sync_id,
     resolve_thread_global_partitions, sync2_record_to_chat_message, Sync2ConversationRecord,
-    Sync2QuerySpec, Sync2RequestType, SyncControlEvent, CMD_SYNC_ACK_DELETE, CMD_SYNC_REQUEST,
-    MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES, SYNC2_MAX_QUERIES_PER_REQUEST, SYNC2_MAX_TS_RANGE_END,
-    SYNC_DISPOSE_ERROR, SYNC_DISPOSE_SUCCESS, SYNC_DISPOSE_USER_CANCEL,
+    Sync2QuerySpec, Sync2RequestType, SyncControlEvent, CMD_SYNC_ACK_DELETE,
+    CMD_SYNC_MOBILE_WAKE_UP, CMD_SYNC_REQUEST, MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES,
+    SYNC2_MAX_QUERIES_PER_REQUEST, SYNC2_MAX_TS_RANGE_END, SYNC_DISPOSE_ERROR,
+    SYNC_DISPOSE_OUTDATED, SYNC_DISPOSE_SUCCESS, SYNC_DISPOSE_USER_CANCEL,
 };
 use zalo_proto::sync_v2_crypto::{
     decrypt_message_cipher, decrypt_metadata_cipher_with_sender, split_sync_v2_frames,
@@ -34,6 +39,11 @@ use crate::secure_store;
 
 const KV_SYNC_V2_IK: &str = "sync_v2_identity_ik_v1";
 const MAX_SYNC_BLOB_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+const BATCH_STALL_TIMEOUT: Duration = Duration::from_secs(25);
+const DISCOVERY_CONFIRM_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_CONSECUTIVE_STALLS: u8 = 3;
+/// Threads already holding at least this many messages locally resume incrementally (`from = max_ts + 1`).
+const INCREMENTAL_RESUME_MIN_MSGS: usize = 50;
 
 #[derive(Debug, Clone)]
 pub struct PhoneSyncProgress {
@@ -48,7 +58,7 @@ pub struct PhoneSyncProgress {
 enum SyncPhase {
     DiscoveringConversations,
     FetchingMessages {
-        remaining_batches: VecDeque<Vec<String>>,
+        remaining_batches: VecDeque<Vec<(String, String)>>,
         total_batches: usize,
         completed_batches: usize,
     },
@@ -60,11 +70,52 @@ struct ActiveSyncRun {
     phase: SyncPhase,
     max_conversations: usize,
     session_record: Option<Sync2SessionRecord>,
-    pending_msg_batches: Vec<(String, bool)>,
+    pending_msg_batches: Vec<(String, Option<u32>, bool)>,
     seen_urls: HashSet<String>,
+    responsed_indices: HashSet<u32>,
+    expected_total_batches: Option<u32>,
+    saw_unindexed_last: bool,
+    confirmed_by_phone: bool,
+    last_activity_at: Instant,
+    wakeup_sent: bool,
+    consecutive_stalls: u8,
     discovered_convs: Vec<Sync2ConversationRecord>,
     discovered_conv_count: usize,
     imported_messages: usize,
+}
+
+impl ActiveSyncRun {
+    fn touch(&mut self) {
+        self.last_activity_at = Instant::now();
+        self.wakeup_sent = false;
+    }
+
+    fn record_chunk_meta(&mut self, idx: Option<u32>, is_last: bool) {
+        if let Some(i) = idx {
+            self.responsed_indices.insert(i);
+            if is_last {
+                self.expected_total_batches = Some(i.saturating_add(1));
+            }
+        } else if is_last {
+            self.saw_unindexed_last = true;
+        }
+    }
+
+    fn is_sub_session_complete(&self) -> bool {
+        if self.saw_unindexed_last {
+            return true;
+        }
+        let Some(total) = self.expected_total_batches else {
+            return false;
+        };
+        if total == 0 {
+            return true;
+        }
+        // Accept both 0-based (`0..total`) and 1-based (`1..=total`) batch indices.
+        let zero_based = (0..total).all(|i| self.responsed_indices.contains(&i));
+        let count_covered = self.responsed_indices.len() >= total as usize;
+        zero_based || count_covered
+    }
 }
 
 #[derive(Default)]
@@ -77,6 +128,10 @@ pub struct PhoneSyncManager {
 }
 
 impl PhoneSyncManager {
+    pub fn is_running(&self) -> bool {
+        self.active.is_some()
+    }
+
     fn next_req_id(&mut self, prefix: &str) -> String {
         self.req_seq = self.req_seq.wrapping_add(1);
         format!("{prefix}_{}", self.req_seq)
@@ -96,12 +151,33 @@ impl PhoneSyncManager {
         Ok(kp)
     }
 
-    fn send_dispose(&mut self, ws_cmd_tx: &Option<tokio_mpsc::UnboundedSender<WsClientCmd>>, sync_id: &str, reason: u8) {
+    fn send_dispose(
+        &mut self,
+        ws_cmd_tx: &Option<tokio_mpsc::UnboundedSender<WsClientCmd>>,
+        sync_id: &str,
+        reason: u8,
+    ) {
         if let Some(ref tx) = ws_cmd_tx {
             let req_id = self.next_req_id("s591");
             let body = build_sync_ack_delete_body(sync_id, reason, &req_id);
             let _ = tx.send(WsClientCmd::SendJson {
                 cmd: CMD_SYNC_ACK_DELETE,
+                sub_cmd: 0,
+                body,
+            });
+        }
+    }
+
+    fn send_wakeup(
+        &mut self,
+        ws_cmd_tx: &Option<tokio_mpsc::UnboundedSender<WsClientCmd>>,
+        sync_id: &str,
+    ) {
+        if let Some(ref tx) = ws_cmd_tx {
+            let req_id = self.next_req_id("s592");
+            let body = build_mobile_wakeup_body(sync_id, &req_id);
+            let _ = tx.send(WsClientCmd::SendJson {
+                cmd: CMD_SYNC_MOBILE_WAKE_UP,
                 sub_cmd: 0,
                 body,
             });
@@ -118,7 +194,6 @@ impl PhoneSyncManager {
             anyhow::bail!("WebSocket chưa trực tuyến — hãy đợi kết nối Zalo Online rồi thử lại.");
         };
 
-        // Cleanly dispose any previous active sync session first
         if let Some(prev) = self.active.take() {
             self.send_dispose(ws_cmd_tx, &prev.sync_id, SYNC_DISPOSE_USER_CANCEL);
         }
@@ -163,6 +238,13 @@ impl PhoneSyncManager {
             session_record: None,
             pending_msg_batches: Vec::new(),
             seen_urls: HashSet::new(),
+            responsed_indices: HashSet::new(),
+            expected_total_batches: None,
+            saw_unindexed_last: false,
+            confirmed_by_phone: false,
+            last_activity_at: Instant::now(),
+            wakeup_sent: false,
+            consecutive_stalls: 0,
             discovered_convs: Vec::new(),
             discovered_conv_count: 0,
             imported_messages: 0,
@@ -198,7 +280,84 @@ impl PhoneSyncManager {
         }
     }
 
-    /// Process any incoming WS event (`cmd 590` ACK error or `cmd 601` Sync V2 controls).
+    /// Periodic watchdog tick (called every ~5s from the worker loop) so Sync V2 never hangs
+    /// indefinitely if iPhone sleeps, drops a chunk, or pauses between batches.
+    pub async fn tick(
+        &mut self,
+        session: &Session,
+        store: &MessageStore,
+        ws_cmd_tx: &Option<tokio_mpsc::UnboundedSender<WsClientCmd>>,
+    ) -> Option<PhoneSyncProgress> {
+        let (sync_id, elapsed, wakeup_sent, is_discovery, confirmed, progress, convs, imported) = {
+            let r = self.active.as_ref()?;
+            (
+                r.sync_id.clone(),
+                r.last_activity_at.elapsed(),
+                r.wakeup_sent,
+                matches!(r.phase, SyncPhase::DiscoveringConversations),
+                r.confirmed_by_phone,
+                self.estimate_progress(r),
+                r.discovered_conv_count,
+                r.imported_messages,
+            )
+        };
+
+        let threshold = if is_discovery && !confirmed {
+            DISCOVERY_CONFIRM_WAIT_TIMEOUT
+        } else {
+            BATCH_STALL_TIMEOUT
+        };
+
+        if elapsed < threshold {
+            return None;
+        }
+
+        if !wakeup_sent {
+            self.send_wakeup(ws_cmd_tx, &sync_id);
+            if let Some(ref mut r) = self.active {
+                r.wakeup_sent = true;
+                r.last_activity_at = Instant::now();
+            }
+            return Some(PhoneSyncProgress {
+                running: true,
+                progress,
+                discovered_convs: convs,
+                imported_messages: imported,
+                status: format!(
+                    "⏳ Đang gửi tín hiệu đánh thức Zalo trên iPhone (đã lưu {imported} tin — giữ màn hình Zalo mở)..."
+                ),
+            });
+        }
+
+        // Still silent after wakeup -> dispose stalled sub-session and advance cleanly!
+        tracing::warn!(
+            "Sync V2 sub-session {} timed out after wakeup (discovery={is_discovery}); advancing",
+            sync_id.chars().take(8).collect::<String>()
+        );
+        if let Some(ref mut r) = self.active {
+            r.consecutive_stalls = r.consecutive_stalls.saturating_add(1);
+            if !is_discovery && r.consecutive_stalls >= MAX_CONSECUTIVE_STALLS {
+                let finished = self.active.take()?;
+                self.send_dispose(ws_cmd_tx, &finished.sync_id, SYNC_DISPOSE_OUTDATED);
+                return Some(PhoneSyncProgress {
+                    running: false,
+                    progress: 1.0,
+                    discovered_convs: finished.discovered_conv_count,
+                    imported_messages: finished.imported_messages,
+                    status: format!(
+                        "✓ Đã tạm hoàn tất đồng bộ ({} hội thoại • {} tin nhắn mới; iPhone tạm ngừng phản hồi các lô còn lại — bạn có thể bấm đồng bộ tiếp bất cứ lúc nào).",
+                        finished.discovered_conv_count, finished.imported_messages
+                    ),
+                });
+            }
+        }
+        Some(
+            self.advance_phase(session, store, ws_cmd_tx, SYNC_DISPOSE_OUTDATED)
+                .await,
+        )
+    }
+
+    /// Process any incoming WS event (`cmd 590` ACK error or `cmd 601/603` Sync V2 controls).
     /// Returns `(Option<PhoneSyncProgress>, newly_imported_messages_count)`.
     pub async fn handle_ws_event(
         &mut self,
@@ -207,7 +366,6 @@ impl PhoneSyncManager {
         store: &MessageStore,
         ws_cmd_tx: &Option<tokio_mpsc::UnboundedSender<WsClientCmd>>,
     ) -> (Option<PhoneSyncProgress>, usize) {
-        // Check cmd 590 server rejection ACK
         if ev.cmd == CMD_SYNC_REQUEST {
             if let Some(code) = ev
                 .payload
@@ -230,8 +388,14 @@ impl PhoneSyncManager {
                         Some(PhoneSyncProgress {
                             running: false,
                             progress: 0.0,
-                            discovered_convs: run.as_ref().map(|r| r.discovered_conv_count).unwrap_or(0),
-                            imported_messages: run.as_ref().map(|r| r.imported_messages).unwrap_or(0),
+                            discovered_convs: run
+                                .as_ref()
+                                .map(|r| r.discovered_conv_count)
+                                .unwrap_or(0),
+                            imported_messages: run
+                                .as_ref()
+                                .map(|r| r.imported_messages)
+                                .unwrap_or(0),
                             status: format!("✗ Lỗi đồng bộ từ máy chủ Zalo (mã {code}): {msg}"),
                         }),
                         0,
@@ -271,37 +435,58 @@ impl PhoneSyncManager {
                     self.temp_key = temp_key;
                 }
                 SyncControlEvent::WaitingConfirmOnPhone { .. } => {
-                    if let Some(ref r) = self.active {
+                    if let Some(ref mut r) = self.active {
+                        r.touch();
+                        let convs = r.discovered_conv_count;
+                        let imported = r.imported_messages;
                         latest_progress = Some(PhoneSyncProgress {
                             running: true,
                             progress: 0.12,
-                            discovered_convs: r.discovered_conv_count,
-                            imported_messages: r.imported_messages,
+                            discovered_convs: convs,
+                            imported_messages: imported,
                             status: "📱 Điện thoại đã nhận tín hiệu — bấm 'Đồng bộ ngay' trên iPhone!"
                                 .into(),
                         });
                     }
                 }
                 SyncControlEvent::UserConfirmed { .. } | SyncControlEvent::MobileActive { .. } => {
+                    if let Some(ref mut r) = self.active {
+                        r.confirmed_by_phone = true;
+                        r.touch();
+                    }
                     if let Some(ref r) = self.active {
                         latest_progress = Some(PhoneSyncProgress {
                             running: true,
                             progress: self.estimate_progress(r).max(0.18),
                             discovered_convs: r.discovered_conv_count,
                             imported_messages: r.imported_messages,
-                            status: "✓ Điện thoại đã xác nhận! Đang truyền & giải mã tin nhắn..."
-                                .into(),
+                            status: format!(
+                                "✓ Điện thoại đã xác nhận! Đang truyền & giải mã tin nhắn ({} tin mới)...",
+                                r.imported_messages
+                            ),
                         });
                     }
                 }
-                SyncControlEvent::MobileIdle { .. } => {
+                SyncControlEvent::MobileIdle { sync_id } => {
+                    let wake_sid = self
+                        .active
+                        .as_ref()
+                        .filter(|r| sync_id.is_empty() || r.sync_id == sync_id)
+                        .map(|r| r.sync_id.clone());
+                    if let Some(sid) = wake_sid {
+                        self.send_wakeup(ws_cmd_tx, &sid);
+                        if let Some(ref mut r) = self.active {
+                            r.wakeup_sent = true;
+                            r.last_activity_at = Instant::now();
+                        }
+                    }
                     if let Some(ref r) = self.active {
                         latest_progress = Some(PhoneSyncProgress {
                             running: true,
                             progress: self.estimate_progress(r),
                             discovered_convs: r.discovered_conv_count,
                             imported_messages: r.imported_messages,
-                            status: "⏳ Zalo trên điện thoại đang tạm nghỉ nền — hãy giữ màn hình Zalo mở..."
+                            status: "⏳ Zalo trên điện thoại đang tạm nghỉ nền — đã gửi lệnh đánh thức, hãy giữ màn hình Zalo mở..."
                                 .into(),
                         });
                     }
@@ -314,7 +499,10 @@ impl PhoneSyncManager {
                             progress: 0.0,
                             discovered_convs: run.discovered_conv_count,
                             imported_messages: run.imported_messages,
-                            status: "Đã hủy hoặc từ chối đồng bộ trên điện thoại.".into(),
+                            status: format!(
+                                "Đã hủy hoặc từ chối đồng bộ trên điện thoại (đã lưu {} tin nhắn).",
+                                run.imported_messages
+                            ),
                         });
                     }
                 }
@@ -366,8 +554,13 @@ impl PhoneSyncManager {
                         .active
                         .as_ref()
                         .is_some_and(|r| sync_id.is_empty() || r.sync_id == sync_id);
-                    if matches_active && is_last {
-                        // `err == 502` means empty partition / no messages in range — advance cleanly!
+                    if !matches_active {
+                        continue;
+                    }
+                    if let Some(ref mut r) = self.active {
+                        r.touch();
+                    }
+                    if is_last {
                         let has_more_batches = self.active.as_ref().is_some_and(|r| {
                             matches!(
                                 &r.phase,
@@ -376,12 +569,14 @@ impl PhoneSyncManager {
                                 } if !remaining_batches.is_empty()
                             )
                         });
-                        if err == 502 || (err == 999 && has_more_batches) {
+                        if err == 502 || has_more_batches {
                             tracing::warn!(
                                 "Sync V2 non-fatal batch err={err} ({message}); advancing to next batch"
                             );
-                            latest_progress =
-                                Some(self.advance_phase(session, store, ws_cmd_tx).await);
+                            latest_progress = Some(
+                                self.advance_phase(session, store, ws_cmd_tx, SYNC_DISPOSE_SUCCESS)
+                                    .await,
+                            );
                         } else if let Some(run) = self.active.take() {
                             self.send_dispose(ws_cmd_tx, &run.sync_id, SYNC_DISPOSE_ERROR);
                             let hint = if err == 999 {
@@ -408,15 +603,21 @@ impl PhoneSyncManager {
                         .as_ref()
                         .is_some_and(|r| sync_id.is_empty() || r.sync_id == sync_id);
                     if matches_active {
-                        latest_progress = Some(self.advance_phase(session, store, ws_cmd_tx).await);
+                        if let Some(ref mut r) = self.active {
+                            r.consecutive_stalls = 0;
+                        }
+                        latest_progress = Some(
+                            self.advance_phase(session, store, ws_cmd_tx, SYNC_DISPOSE_SUCCESS)
+                                .await,
+                        );
                     }
                 }
                 SyncControlEvent::BatchReady {
                     url,
                     sync_id,
                     batch_type,
+                    idx,
                     is_last,
-                    ..
                 } => {
                     let matches_active = self
                         .active
@@ -429,18 +630,28 @@ impl PhoneSyncManager {
                         if !r.seen_urls.insert(url.clone()) {
                             continue;
                         }
+                        r.confirmed_by_phone = true;
+                        r.consecutive_stalls = 0;
+                        r.touch();
                     }
 
                     if batch_type == 2 {
                         match self
-                            .process_metadata_batch(session, store, &url, is_last)
+                            .process_metadata_batch(session, store, &url, idx, is_last)
                             .await
                         {
                             Ok((new_msgs, finished)) => {
                                 total_new_msgs += new_msgs;
                                 if finished {
-                                    latest_progress =
-                                        Some(self.advance_phase(session, store, ws_cmd_tx).await);
+                                    latest_progress = Some(
+                                        self.advance_phase(
+                                            session,
+                                            store,
+                                            ws_cmd_tx,
+                                            SYNC_DISPOSE_SUCCESS,
+                                        )
+                                        .await,
+                                    );
                                 } else if let Some(ref r) = self.active {
                                     latest_progress = Some(PhoneSyncProgress {
                                         running: true,
@@ -448,7 +659,7 @@ impl PhoneSyncManager {
                                         discovered_convs: r.discovered_conv_count,
                                         imported_messages: r.imported_messages,
                                         status: format!(
-                                            "🔐 Đã thiết lập khóa phiên E2EE với iPhone (đã nạp {} tin)...",
+                                            "🔐 Đã thiết lập khóa phiên E2EE với iPhone (đã nạp {} tin mới)...",
                                             r.imported_messages
                                         ),
                                     });
@@ -463,7 +674,9 @@ impl PhoneSyncManager {
                                         progress: 0.0,
                                         discovered_convs: run.discovered_conv_count,
                                         imported_messages: run.imported_messages,
-                                        status: format!("✗ Giải mã khóa phiên Sync V2 thất bại: {e}"),
+                                        status: format!(
+                                            "✗ Giải mã khóa phiên Sync V2 thất bại: {e}"
+                                        ),
                                     });
                                 }
                             }
@@ -475,16 +688,30 @@ impl PhoneSyncManager {
                             .is_some_and(|r| r.session_record.is_some());
                         if !has_session {
                             if let Some(ref mut r) = self.active {
-                                r.pending_msg_batches.push((url, is_last));
+                                r.pending_msg_batches.push((url, idx, is_last));
                             }
                             continue;
                         }
                         match self.process_data_batch(session, store, &url).await {
                             Ok(new_msgs) => {
                                 total_new_msgs += new_msgs;
-                                if is_last {
-                                    latest_progress =
-                                        Some(self.advance_phase(session, store, ws_cmd_tx).await);
+                                let complete = if let Some(ref mut r) = self.active {
+                                    r.record_chunk_meta(idx, is_last);
+                                    r.touch();
+                                    r.is_sub_session_complete()
+                                } else {
+                                    false
+                                };
+                                if complete {
+                                    latest_progress = Some(
+                                        self.advance_phase(
+                                            session,
+                                            store,
+                                            ws_cmd_tx,
+                                            SYNC_DISPOSE_SUCCESS,
+                                        )
+                                        .await,
+                                    );
                                 } else if let Some(ref r) = self.active {
                                     latest_progress = Some(PhoneSyncProgress {
                                         running: true,
@@ -500,9 +727,22 @@ impl PhoneSyncManager {
                             }
                             Err(e) => {
                                 tracing::warn!("Sync V2 data batch error: {e}");
-                                if is_last {
-                                    latest_progress =
-                                        Some(self.advance_phase(session, store, ws_cmd_tx).await);
+                                let complete = if let Some(ref mut r) = self.active {
+                                    r.record_chunk_meta(idx, is_last);
+                                    r.is_sub_session_complete()
+                                } else {
+                                    false
+                                };
+                                if complete {
+                                    latest_progress = Some(
+                                        self.advance_phase(
+                                            session,
+                                            store,
+                                            ws_cmd_tx,
+                                            SYNC_DISPOSE_SUCCESS,
+                                        )
+                                        .await,
+                                    );
                                 }
                             }
                         }
@@ -519,6 +759,7 @@ impl PhoneSyncManager {
         session: &Session,
         store: &MessageStore,
         url: &str,
+        idx: Option<u32>,
         is_last_meta: bool,
     ) -> Result<(usize, bool)> {
         let ik = Self::load_or_create_ik(store)?;
@@ -540,7 +781,8 @@ impl PhoneSyncManager {
                 let mut last_rec: Option<Sync2SessionRecord> = None;
                 let mut pts = Vec::new();
                 for frame in frames {
-                    let (rec, pt, _sender_ik) = decrypt_metadata_cipher_with_sender(frame, &ik, &ek)?;
+                    let (rec, pt, _sender_ik) =
+                        decrypt_metadata_cipher_with_sender(frame, &ik, &ek)?;
                     if !pt.is_empty() {
                         pts.push(pt);
                     }
@@ -555,6 +797,8 @@ impl PhoneSyncManager {
 
         let pending = if let Some(ref mut r) = self.active {
             r.session_record = Some(record);
+            r.record_chunk_meta(idx, is_last_meta);
+            r.touch();
             std::mem::take(&mut r.pending_msg_batches)
         } else {
             Vec::new()
@@ -565,16 +809,20 @@ impl PhoneSyncManager {
             new_msgs += self.ingest_decrypted_payload(session, store, &pt).await?;
         }
 
-        let mut saw_last = is_last_meta;
-        for (p_url, p_last) in pending {
+        for (p_url, p_idx, p_last) in pending {
             if let Ok(n) = self.process_data_batch(session, store, &p_url).await {
                 new_msgs += n;
             }
-            if p_last {
-                saw_last = true;
+            if let Some(ref mut r) = self.active {
+                r.record_chunk_meta(p_idx, p_last);
+                r.touch();
             }
         }
-        Ok((new_msgs, saw_last))
+        let complete = self
+            .active
+            .as_ref()
+            .is_some_and(ActiveSyncRun::is_sub_session_complete);
+        Ok((new_msgs, complete))
     }
 
     async fn process_data_batch(
@@ -664,7 +912,7 @@ impl PhoneSyncManager {
             .map(|t| (t.id, t.name))
             .collect();
 
-        let mut inserted = 0usize;
+        let mut batch_records: Vec<(MessageRecord, bool)> = Vec::new();
         for part in &msg_chunk.partitions {
             let Some((thread_id, is_group)) =
                 normalize_partition_id(&part.id, None, &self.noise_map)
@@ -681,38 +929,38 @@ impl PhoneSyncManager {
                     &known_names,
                 ) {
                     let is_recalled = cm.msg_type == "chat.undo";
-                    let db_rec = MessageRecord {
-                        msg_id: cm.msg_id,
-                        cli_msg_id: cm.cli_msg_id,
-                        thread_id: cm.thread_id,
-                        sender_id: cm.sender_id,
-                        sender_name: cm.sender_name,
-                        is_self: cm.is_self,
-                        content: cm.content,
-                        msg_type: cm.msg_type,
-                        media_hash: None,
-                        media_url: cm.media_url,
-                        media_thumb_url: cm.media_thumb_url,
-                        thumb_hash: None,
-                        media_filename: cm.media_filename,
-                        media_size_bytes: cm.media_size_bytes,
-                        reactions_json: None,
-                        is_recalled,
-                        ts_ms: cm.ts_ms,
-                        synced_remote: false,
-                    };
-                    if store
-                        .insert_message_with_options(&db_rec, is_group, false)
-                        .unwrap_or(false)
-                    {
-                        inserted += 1;
-                    }
+                    batch_records.push((
+                        MessageRecord {
+                            msg_id: cm.msg_id,
+                            cli_msg_id: cm.cli_msg_id,
+                            thread_id: cm.thread_id,
+                            sender_id: cm.sender_id,
+                            sender_name: cm.sender_name,
+                            is_self: cm.is_self,
+                            content: cm.content,
+                            msg_type: cm.msg_type,
+                            media_hash: None,
+                            media_url: cm.media_url,
+                            media_thumb_url: cm.media_thumb_url,
+                            thumb_hash: None,
+                            media_filename: cm.media_filename,
+                            media_size_bytes: cm.media_size_bytes,
+                            reactions_json: None,
+                            is_recalled,
+                            ts_ms: cm.ts_ms,
+                            synced_remote: false,
+                        },
+                        is_group,
+                    ));
                 }
             }
         }
 
+        // Single-transaction SQLite batch insert (100-300x faster than row-by-row auto-commit!)
+        let inserted = store.insert_messages_batch(&batch_records)?;
         if let Some(ref mut r) = self.active {
             r.imported_messages += inserted;
+            r.touch();
         }
         Ok(inserted)
     }
@@ -722,6 +970,7 @@ impl PhoneSyncManager {
         session: &Session,
         store: &MessageStore,
         ws_cmd_tx: &Option<tokio_mpsc::UnboundedSender<WsClientCmd>>,
+        dispose_reason: u8,
     ) -> PhoneSyncProgress {
         let Some(mut run) = self.active.take() else {
             return PhoneSyncProgress {
@@ -733,8 +982,10 @@ impl PhoneSyncManager {
             };
         };
 
-        // Always release the finished sub-session cleanly on phone via cmd 591
-        self.send_dispose(ws_cmd_tx, &run.sync_id, SYNC_DISPOSE_SUCCESS);
+        // Always release the finished sub-session cleanly on phone via cmd 591,
+        // then pause briefly so iPhone closes it cleanly before receiving the next cmd 590.
+        self.send_dispose(ws_cmd_tx, &run.sync_id, dispose_reason);
+        tokio::time::sleep(Duration::from_millis(250)).await;
 
         match run.phase {
             SyncPhase::DiscoveringConversations => {
@@ -746,9 +997,10 @@ impl PhoneSyncManager {
                     .sort_by_key(|a| std::cmp::Reverse(a.last_ts));
 
                 let mut seen_parts = HashSet::new();
-                let mut partitions: Vec<String> = Vec::new();
+                // Each entry is `(partition_for_phone, local_thread_id)`
+                let mut partitions: Vec<(String, String)> = Vec::new();
                 for c in &run.discovered_convs {
-                    let Some((_tid, is_grp)) =
+                    let Some((tid, is_grp)) =
                         normalize_partition_id(&c.conv_id, Some(c.conv_type), &self.noise_map)
                     else {
                         continue;
@@ -768,7 +1020,7 @@ impl PhoneSyncManager {
                         format!("oneone/{raw_bare}")
                     };
                     if seen_parts.insert(p.clone()) {
-                        partitions.push(p);
+                        partitions.push((p, tid));
                     }
                 }
 
@@ -776,16 +1028,23 @@ impl PhoneSyncManager {
                 // `globalId` via `getprofiles/v2` + `getmg-v2` (never raw local numeric IDs!).
                 if partitions.is_empty() {
                     if let Ok(threads) = store.list_threads(120) {
-                        let pairs: Vec<(String, bool)> = threads
-                            .into_iter()
-                            .map(|t| (t.id, t.is_group))
-                            .collect();
+                        let pairs: Vec<(String, bool)> =
+                            threads.into_iter().map(|t| (t.id, t.is_group)).collect();
                         let (resolved_parts, extra_map) =
                             resolve_thread_global_partitions(session, &pairs).await;
                         self.noise_map.extend(extra_map);
                         for p in resolved_parts {
+                            let bare = p
+                                .split_once('/')
+                                .map(|(_, b)| b)
+                                .unwrap_or(&p);
+                            let local_tid = self
+                                .noise_map
+                                .get(bare)
+                                .cloned()
+                                .unwrap_or_else(|| bare.to_string());
                             if seen_parts.insert(p.clone()) {
-                                partitions.push(p);
+                                partitions.push((p, local_tid));
                             }
                         }
                     }
@@ -796,7 +1055,7 @@ impl PhoneSyncManager {
                 }
 
                 let total_convs = partitions.len();
-                let mut queue: VecDeque<Vec<String>> = partitions
+                let mut queue: VecDeque<Vec<(String, String)>> = partitions
                     .chunks(SYNC2_MAX_QUERIES_PER_REQUEST)
                     .map(|c| c.to_vec())
                     .collect();
@@ -813,6 +1072,7 @@ impl PhoneSyncManager {
                         total_convs,
                         run.imported_messages,
                         run.max_conversations,
+                        run.consecutive_stalls,
                     ) {
                         return PhoneSyncProgress {
                             running: false,
@@ -822,7 +1082,6 @@ impl PhoneSyncManager {
                             status: format!("✗ Không gửi được yêu cầu lô tin nhắn: {e}"),
                         };
                     }
-                    let _ = session;
                     return PhoneSyncProgress {
                         running: true,
                         progress: 0.25,
@@ -862,6 +1121,7 @@ impl PhoneSyncManager {
                         run.discovered_conv_count,
                         run.imported_messages,
                         run.max_conversations,
+                        run.consecutive_stalls,
                     ) {
                         return PhoneSyncProgress {
                             running: false,
@@ -904,13 +1164,14 @@ impl PhoneSyncManager {
         &mut self,
         store: &MessageStore,
         ws_cmd_tx: &Option<tokio_mpsc::UnboundedSender<WsClientCmd>>,
-        batch_partitions: Vec<String>,
-        remaining_batches: VecDeque<Vec<String>>,
+        batch_partitions: Vec<(String, String)>,
+        remaining_batches: VecDeque<Vec<(String, String)>>,
         total_batches: usize,
         completed_batches: usize,
         discovered_conv_count: usize,
         imported_messages: usize,
         max_conversations: usize,
+        consecutive_stalls: u8,
     ) -> Result<()> {
         let Some(ref tx) = ws_cmd_tx else {
             anyhow::bail!("WebSocket mất kết nối");
@@ -922,14 +1183,23 @@ impl PhoneSyncManager {
         self.ussidx = self.ussidx.wrapping_add(1);
         let req_id = self.next_req_id("s590m");
 
+        // Fast incremental resume: threads already having >= 50 messages locally pull from `max_ts + 1`
+        let local_stats = store.thread_sync_stats().unwrap_or_default();
         let queries: Vec<Sync2QuerySpec> = batch_partitions
             .into_iter()
             .take(SYNC2_MAX_QUERIES_PER_REQUEST)
-            .map(|partition| Sync2QuerySpec {
-                partition,
-                from: 0,
-                to: SYNC2_MAX_TS_RANGE_END,
-                limit: 100_000,
+            .map(|(partition, local_tid)| {
+                let from_ts = local_stats
+                    .get(&local_tid)
+                    .filter(|(cnt, max_ts)| *cnt >= INCREMENTAL_RESUME_MIN_MSGS && *max_ts > 0)
+                    .map(|(_, max_ts)| max_ts.saturating_add(1))
+                    .unwrap_or(0);
+                Sync2QuerySpec {
+                    partition,
+                    from: from_ts,
+                    to: SYNC2_MAX_TS_RANGE_END,
+                    limit: 100_000,
+                }
             })
             .collect();
 
@@ -962,6 +1232,13 @@ impl PhoneSyncManager {
             session_record: None,
             pending_msg_batches: Vec::new(),
             seen_urls: HashSet::new(),
+            responsed_indices: HashSet::new(),
+            expected_total_batches: None,
+            saw_unindexed_last: false,
+            confirmed_by_phone: true,
+            last_activity_at: Instant::now(),
+            wakeup_sent: false,
+            consecutive_stalls,
             discovered_convs: Vec::new(),
             discovered_conv_count,
             imported_messages,
@@ -982,10 +1259,4 @@ impl PhoneSyncManager {
             }
         }
     }
-}
-
-/// Expose `sync_v2` helper reference for sanity checks.
-#[allow(dead_code)]
-fn _keep_sync_v2_linked() {
-    let _ = sync_v2::CMD_SYNC_MOBILE_WAKE_UP;
 }
