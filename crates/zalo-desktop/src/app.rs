@@ -124,12 +124,24 @@ enum InfoDrawerTab {
     Links,
 }
 
-struct PendingClipboardImage {
-    bytes: Vec<u8>,
-    filename: String,
-    width: u32,
-    height: u32,
-    preview_tex: Option<TextureHandle>,
+enum PendingAttachment {
+    Image {
+        bytes: Vec<u8>,
+        filename: String,
+        width: u32,
+        height: u32,
+        preview_tex: Option<TextureHandle>,
+    },
+    File {
+        path: PathBuf,
+        filename: String,
+        size_bytes: i64,
+    },
+}
+
+enum ChatDisplayGroup {
+    Single(usize),
+    Album(Vec<usize>),
 }
 
 #[derive(Debug, Clone)]
@@ -295,7 +307,8 @@ pub struct ZaloApp {
     // Media & Avatar caches
     textures: LruTextureCache,
     avatars: LruTextureCache,
-    pending_image: Option<PendingClipboardImage>,
+    pending_attachments: Vec<PendingAttachment>,
+    attachment_seq: u64,
     prev_ctrl_v_down: bool,
     lightbox: Option<LightboxState>,
     forward_modal_msg: Option<MessageRecord>,
@@ -399,7 +412,8 @@ impl ZaloApp {
             poll_allow_multi: true,
             textures: LruTextureCache::new(MAX_UI_TEXTURES),
             avatars: LruTextureCache::new(MAX_AVATAR_TEXTURES),
-            pending_image: None,
+            pending_attachments: Vec::new(),
+            attachment_seq: 0,
             prev_ctrl_v_down: false,
             lightbox: None,
             forward_modal_msg: None,
@@ -830,8 +844,8 @@ impl ZaloApp {
                 self.composer.clear();
             } else if self.pending_reply.is_some() {
                 self.pending_reply = None;
-            } else if self.pending_image.is_some() {
-                self.pending_image = None;
+            } else if !self.pending_attachments.is_empty() {
+                self.pending_attachments.clear();
             } else if self.show_emoji_picker {
                 self.show_emoji_picker = false;
             } else if !self.search_query.is_empty() {
@@ -858,7 +872,7 @@ impl ZaloApp {
         }
     }
 
-    fn handle_clipboard_and_drop(&mut self, ctx: &egui::Context, thread_id: &str, is_group: bool) {
+    fn handle_clipboard_and_drop(&mut self, ctx: &egui::Context, _thread_id: &str, _is_group: bool) {
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -866,12 +880,11 @@ impl ZaloApp {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        if dropped.len() == 1 {
-            self.stage_or_send_path(ctx, dropped[0].clone(), thread_id, is_group, true);
-        } else {
+        if !dropped.is_empty() {
             for path in dropped {
-                self.stage_or_send_path(ctx, path, thread_id, is_group, false);
+                self.stage_path_attachment(ctx, path);
             }
+            ctx.memory_mut(|m| m.request_focus(Id::new("chat_composer_input")));
         }
 
         // egui-winit 0.31 intercepts Ctrl+V and returns early without emitting Event::Key(V, pressed=true)
@@ -893,18 +906,12 @@ impl ZaloApp {
                     )
                 })
             });
-        if win_ctrl_v || egui_ctrl_v {
-            let _ = self.try_paste_clipboard_media(ctx, thread_id, is_group, false);
+        if (win_ctrl_v || egui_ctrl_v) && self.try_paste_clipboard_media(ctx, false) {
+            ctx.memory_mut(|m| m.request_focus(Id::new("chat_composer_input")));
         }
     }
 
-    fn try_paste_clipboard_media(
-        &mut self,
-        ctx: &egui::Context,
-        thread_id: &str,
-        is_group: bool,
-        report_empty: bool,
-    ) -> bool {
+    fn try_paste_clipboard_media(&mut self, ctx: &egui::Context, report_empty: bool) -> bool {
         // 1. Raw image bitmap in clipboard (Win+Shift+S, Snipping Tool, PrtSc, Copy Image)
         if let Ok(mut cb) = arboard::Clipboard::new() {
             if let Ok(img) = cb.get_image() {
@@ -912,37 +919,45 @@ impl ZaloApp {
                 let h = img.height as u32;
                 let rgba = img.bytes.into_owned();
                 if let Ok(png_bytes) = encode_png_from_rgba(w, h, &rgba) {
+                    self.attachment_seq = self.attachment_seq.wrapping_add(1);
                     let color_img =
                         ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
                     let tex = ctx.load_texture(
-                        "clipboard_preview",
+                        format!("staged_clip_{}", self.attachment_seq),
                         color_img,
                         TextureOptions::LINEAR,
                     );
-                    self.pending_image = Some(PendingClipboardImage {
+                    self.pending_attachments.push(PendingAttachment::Image {
                         bytes: png_bytes,
                         filename: format!(
-                            "clipboard_{}.png",
-                            chrono::Utc::now().timestamp_millis()
+                            "clipboard_{}_{}.png",
+                            chrono::Utc::now().timestamp_millis(),
+                            self.attachment_seq
                         ),
                         width: w,
                         height: h,
                         preview_tex: Some(tex),
                     });
-                    self.status_banner =
-                        format!("Đã dán ảnh từ Clipboard ({w}×{h}). Bấm Enter hoặc 'Gửi ảnh này' để gửi.");
+                    let total = self.pending_attachments.len();
+                    self.status_banner = format!(
+                        "Đã dán ảnh vào khung soạn ({w}×{h} • tổng {total} đính kèm). Nhấn Enter hoặc bấm Gửi để gửi."
+                    );
                     return true;
                 }
             }
         }
 
-        // 2. Copied files from Windows Explorer (CF_HDROP)
+        // 2. Copied files/images from Windows Explorer (CF_HDROP) -> ALWAYS stage, never auto-send!
         let files = read_clipboard_file_paths();
         if !files.is_empty() {
-            let single = files.len() == 1;
+            let added = files.len();
             for path in files {
-                self.stage_or_send_path(ctx, path, thread_id, is_group, single);
+                self.stage_path_attachment(ctx, path);
             }
+            let total = self.pending_attachments.len();
+            self.status_banner = format!(
+                "Đã đính kèm {added} ảnh/tệp từ Clipboard (tổng {total} đính kèm). Nhấn Enter hoặc bấm Gửi để gửi."
+            );
             return true;
         }
 
@@ -953,14 +968,11 @@ impl ZaloApp {
         false
     }
 
-    fn stage_or_send_path(
-        &mut self,
-        ctx: &egui::Context,
-        path: PathBuf,
-        thread_id: &str,
-        is_group: bool,
-        allow_stage_preview: bool,
-    ) {
+    fn stage_path_attachment(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let filename = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "attachment.bin".into());
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -969,43 +981,32 @@ impl ZaloApp {
         if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
             if let Ok(bytes) = std::fs::read(&path) {
                 if let Ok((w, h, rgba)) = decode_rgba(&bytes) {
-                    let filename = path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "image.png".into());
-                    if allow_stage_preview {
-                        let color_img =
-                            ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-                        let tex = ctx.load_texture(
-                            "staged_image_preview",
-                            color_img,
-                            TextureOptions::LINEAR,
-                        );
-                        self.pending_image = Some(PendingClipboardImage {
-                            bytes,
-                            filename,
-                            width: w,
-                            height: h,
-                            preview_tex: Some(tex),
-                        });
-                    } else {
-                        let _ = self.worker.cmd_tx.send(UiCommand::SendImage {
-                            thread_id: thread_id.to_string(),
-                            is_group,
-                            bytes,
-                            filename,
-                            width: w,
-                            height: h,
-                        });
-                    }
+                    self.attachment_seq = self.attachment_seq.wrapping_add(1);
+                    let color_img =
+                        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                    let tex = ctx.load_texture(
+                        format!("staged_img_{}", self.attachment_seq),
+                        color_img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.pending_attachments.push(PendingAttachment::Image {
+                        bytes,
+                        filename,
+                        width: w,
+                        height: h,
+                        preview_tex: Some(tex),
+                    });
                     return;
                 }
             }
         }
-        let _ = self.worker.cmd_tx.send(UiCommand::SendFile {
-            thread_id: thread_id.to_string(),
-            is_group,
+        let size_bytes = std::fs::metadata(&path)
+            .map(|m| m.len() as i64)
+            .unwrap_or(0);
+        self.pending_attachments.push(PendingAttachment::File {
             path,
+            filename,
+            size_bytes,
         });
     }
 
@@ -2231,67 +2232,177 @@ impl ZaloApp {
                             }
                         }
 
-                        // Pending Clipboard / Dropped Image Preview
-                        if let Some(ref staged) = self.pending_image {
-                            let mut send_staged = false;
-                            let mut clear_staged = false;
+                        // Zalo-PC Staged Attachments Strip (Ctrl+V / Drag-Drop / Multi-Photo / File — waits for Enter or Gửi!)
+                        if !self.pending_attachments.is_empty() {
+                            let mut remove_idx: Option<usize> = None;
+                            let mut clear_all = false;
+                            let count = self.pending_attachments.len();
                             Frame::new()
                                 .fill(p.input_bg)
-                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.45)))
                                 .corner_radius(CornerRadius::same(10))
-                                .inner_margin(Margin::same(10))
+                                .inner_margin(Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        if let Some(ref tex) = staged.preview_tex {
-                                            let sz = fit_size(tex.size_vec2(), Vec2::new(68.0, 68.0));
-                                            ui.add(
-                                                egui::Image::new((tex.id(), sz))
-                                                    .corner_radius(CornerRadius::same(6)),
-                                            );
-                                        }
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} ({}×{}, {})",
-                                                    staged.filename,
-                                                    staged.width,
-                                                    staged.height,
-                                                    format_bytes(staged.bytes.len() as i64)
-                                                ))
-                                                .strong(),
-                                            );
-                                            ui.horizontal(|ui| {
-                                                let send_btn = Button::new(
-                                                    RichText::new("Gửi ảnh này")
-                                                        .color(Color32::WHITE)
-                                                        .strong(),
-                                                )
-                                                .fill(p.accent);
-                                                if ui.add(send_btn).clicked() {
-                                                    send_staged = true;
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "📎 Đính kèm {count} ảnh/tệp — nhấn Enter hoặc bấm Gửi (Esc hủy)"
+                                            ))
+                                            .small()
+                                            .strong()
+                                            .color(p.accent),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui.small_button("✕ Xóa tất cả").clicked() {
+                                                    clear_all = true;
                                                 }
-                                                if ui.button("Hủy").clicked() {
-                                                    clear_staged = true;
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                    egui::ScrollArea::horizontal()
+                                        .id_salt("pending_attach_strip")
+                                        .max_height(84.0)
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                for (idx, att) in
+                                                    self.pending_attachments.iter().enumerate()
+                                                {
+                                                    match att {
+                                                        PendingAttachment::Image {
+                                                            filename,
+                                                            width,
+                                                            height,
+                                                            bytes,
+                                                            preview_tex,
+                                                        } => {
+                                                            let (tile_r, resp) = ui
+                                                                .allocate_exact_size(
+                                                                    Vec2::splat(72.0),
+                                                                    Sense::hover(),
+                                                                );
+                                                            ui.painter().rect_filled(
+                                                                tile_r,
+                                                                CornerRadius::same(8),
+                                                                p.surface_bg,
+                                                            );
+                                                            if let Some(tex) = preview_tex {
+                                                                let uv = center_crop_square_uv(
+                                                                    tex.size_vec2(),
+                                                                );
+                                                                ui.painter().image(
+                                                                    tex.id(),
+                                                                    tile_r,
+                                                                    uv,
+                                                                    Color32::WHITE,
+                                                                );
+                                                            }
+                                                            ui.painter().rect_stroke(
+                                                                tile_r,
+                                                                CornerRadius::same(8),
+                                                                Stroke::new(1.0_f32, p.border),
+                                                                egui::StrokeKind::Inside,
+                                                            );
+                                                            let x_rect = Rect::from_center_size(
+                                                                Pos2::new(
+                                                                    tile_r.max.x - 10.0,
+                                                                    tile_r.min.y + 10.0,
+                                                                ),
+                                                                Vec2::splat(17.0),
+                                                            );
+                                                            let x_resp = ui.interact(
+                                                                x_rect,
+                                                                ui.id().with(("rm_att", idx)),
+                                                                Sense::click(),
+                                                            );
+                                                            ui.painter().circle_filled(
+                                                                x_rect.center(),
+                                                                8.5,
+                                                                if x_resp.hovered() {
+                                                                    p.badge_red
+                                                                } else {
+                                                                    Color32::from_black_alpha(180)
+                                                                },
+                                                            );
+                                                            ui.painter().text(
+                                                                x_rect.center(),
+                                                                Align2::CENTER_CENTER,
+                                                                "✕",
+                                                                egui::FontId::proportional(10.0),
+                                                                Color32::WHITE,
+                                                            );
+                                                            if x_resp.clicked() {
+                                                                remove_idx = Some(idx);
+                                                            }
+                                                            resp.on_hover_text(format!(
+                                                                "{filename} ({width}×{height}, {})",
+                                                                format_bytes(bytes.len() as i64)
+                                                            ));
+                                                        }
+                                                        PendingAttachment::File {
+                                                            filename,
+                                                            size_bytes,
+                                                            ..
+                                                        } => {
+                                                            Frame::new()
+                                                                .fill(p.surface_bg)
+                                                                .stroke(Stroke::new(
+                                                                    1.0_f32, p.border,
+                                                                ))
+                                                                .corner_radius(CornerRadius::same(8))
+                                                                .inner_margin(Margin::symmetric(
+                                                                    10, 6,
+                                                                ))
+                                                                .show(ui, |ui| {
+                                                                    ui.horizontal(|ui| {
+                                                                        ui.vertical(|ui| {
+                                                                            ui.label(
+                                                                                RichText::new(
+                                                                                    format!(
+                                                                                        "📄 {}",
+                                                                                        truncate_chars(
+                                                                                            filename,
+                                                                                            22
+                                                                                        )
+                                                                                    ),
+                                                                                )
+                                                                                .small()
+                                                                                .strong(),
+                                                                            );
+                                                                            ui.label(
+                                                                                RichText::new(
+                                                                                    format_bytes(
+                                                                                        *size_bytes,
+                                                                                    ),
+                                                                                )
+                                                                                .size(10.5)
+                                                                                .color(p.text_muted),
+                                                                            );
+                                                                        });
+                                                                        if ui
+                                                                            .small_button("✕")
+                                                                            .clicked()
+                                                                        {
+                                                                            remove_idx = Some(idx);
+                                                                        }
+                                                                    });
+                                                                });
+                                                        }
+                                                    }
                                                 }
                                             });
                                         });
-                                    });
                                 });
                             ui.add_space(6.0);
-                            if send_staged {
-                                if let Some(img) = self.pending_image.take() {
-                                    let _ = self.worker.cmd_tx.send(UiCommand::SendImage {
-                                        thread_id: tid.clone(),
-                                        is_group,
-                                        bytes: img.bytes,
-                                        filename: img.filename,
-                                        width: img.width,
-                                        height: img.height,
-                                    });
-                                    self.force_scroll_bottom = true;
+                            if clear_all {
+                                self.pending_attachments.clear();
+                            } else if let Some(idx) = remove_idx {
+                                if idx < self.pending_attachments.len() {
+                                    self.pending_attachments.remove(idx);
                                 }
-                            } else if clear_staged {
-                                self.pending_image = None;
                             }
                         }
 
@@ -2335,10 +2446,12 @@ impl ZaloApp {
                                     .add_filter("Hình ảnh", &["png", "jpg", "jpeg", "webp", "gif"])
                                     .pick_files()
                                 {
-                                    let single = paths.len() == 1;
                                     for path in paths {
-                                        self.stage_or_send_path(ctx, path, &tid, is_group, single);
+                                        self.stage_path_attachment(ctx, path);
                                     }
+                                    ctx.memory_mut(|m| {
+                                        m.request_focus(Id::new("chat_composer_input"))
+                                    });
                                 }
                             }
                             if ui
@@ -2349,8 +2462,11 @@ impl ZaloApp {
                                 )
                                 .on_hover_text("Dán ảnh chụp màn hình hoặc tệp từ Clipboard (Ctrl+V)")
                                 .clicked()
+                                && self.try_paste_clipboard_media(ctx, true)
                             {
-                                let _ = self.try_paste_clipboard_media(ctx, &tid, is_group, true);
+                                ctx.memory_mut(|m| {
+                                    m.request_focus(Id::new("chat_composer_input"))
+                                });
                             }
                             if ui
                                 .add(
@@ -2363,12 +2479,11 @@ impl ZaloApp {
                             {
                                 if let Some(paths) = rfd::FileDialog::new().pick_files() {
                                     for path in paths {
-                                        let _ = self.worker.cmd_tx.send(UiCommand::SendFile {
-                                            thread_id: tid.clone(),
-                                            is_group,
-                                            path,
-                                        });
+                                        self.stage_path_attachment(ctx, path);
                                     }
+                                    ctx.memory_mut(|m| {
+                                        m.request_focus(Id::new("chat_composer_input"))
+                                    });
                                 }
                             }
                             if is_group
@@ -2490,26 +2605,13 @@ impl ZaloApp {
                             }
 
                             if enter_without_shift
-                                && self.composer.trim().is_empty()
-                                && self.pending_image.is_some()
+                                && (edit_resp.has_focus() || !self.pending_attachments.is_empty())
                             {
-                                if let Some(img) = self.pending_image.take() {
-                                    let _ = self.worker.cmd_tx.send(UiCommand::SendImage {
-                                        thread_id: tid.clone(),
-                                        is_group,
-                                        bytes: img.bytes,
-                                        filename: img.filename,
-                                        width: img.width,
-                                        height: img.height,
-                                    });
-                                    self.force_scroll_bottom = true;
-                                    self.near_bottom = true;
-                                }
-                            } else if enter_without_shift && edit_resp.has_focus() {
                                 trigger_send = true;
                             }
 
-                            let can_send = !self.composer.trim().is_empty();
+                            let can_send = !self.composer.trim().is_empty()
+                                || !self.pending_attachments.is_empty();
                             let send_lbl = if self.pending_edit.is_some() {
                                 "Lưu sửa"
                             } else {
@@ -2538,46 +2640,83 @@ impl ZaloApp {
                             }
                         });
 
-                        if trigger_send && !self.composer.trim().is_empty() {
+                        if trigger_send
+                            && (!self.composer.trim().is_empty()
+                                || !self.pending_attachments.is_empty())
+                        {
+                            // 1) Dispatch all staged images & files first (Zalo PC behavior)
+                            let staged = std::mem::take(&mut self.pending_attachments);
+                            for att in staged {
+                                match att {
+                                    PendingAttachment::Image {
+                                        bytes,
+                                        filename,
+                                        width,
+                                        height,
+                                        ..
+                                    } => {
+                                        let _ = self.worker.cmd_tx.send(UiCommand::SendImage {
+                                            thread_id: tid.clone(),
+                                            is_group,
+                                            bytes,
+                                            filename,
+                                            width,
+                                            height,
+                                        });
+                                    }
+                                    PendingAttachment::File { path, .. } => {
+                                        let _ = self.worker.cmd_tx.send(UiCommand::SendFile {
+                                            thread_id: tid.clone(),
+                                            is_group,
+                                            path,
+                                        });
+                                    }
+                                }
+                            }
+
+                            // 2) Dispatch typed text / caption message if non-empty
                             let text = std::mem::take(&mut self.composer).trim().to_string();
-                            if let Some(orig) = self.pending_edit.take() {
-                                let _ = self.worker.cmd_tx.send(UiCommand::EditMessage {
-                                    thread_id: tid.clone(),
-                                    is_group,
-                                    old_msg_id: orig.msg_id,
-                                    old_cli_msg_id: orig.cli_msg_id,
-                                    new_text: text,
-                                });
-                            } else {
-                                let now = chrono::Utc::now().timestamp_millis();
-                                let local_id = format!("local_{now}");
-                                let display_text = if let Some(ref q) = self.pending_reply {
-                                    let short_q: String = q.text.chars().take(80).collect();
-                                    format!("↪ {}: \"{short_q}\"\n{text}", q.sender_name)
-                                } else {
-                                    text.clone()
-                                };
-                                self.pending_outbound.push(PendingOutbound {
-                                    local_id: local_id.clone(),
-                                    thread_id: tid.clone(),
-                                    content: display_text,
-                                    failed: false,
-                                });
-                                if let Some(quote) = self.pending_reply.take() {
-                                    let _ = self.worker.cmd_tx.send(UiCommand::SendReplyMessage {
-                                        local_id,
+                            if !text.is_empty() {
+                                if let Some(orig) = self.pending_edit.take() {
+                                    let _ = self.worker.cmd_tx.send(UiCommand::EditMessage {
                                         thread_id: tid.clone(),
                                         is_group,
-                                        text,
-                                        quote,
+                                        old_msg_id: orig.msg_id,
+                                        old_cli_msg_id: orig.cli_msg_id,
+                                        new_text: text,
                                     });
                                 } else {
-                                    let _ = self.worker.cmd_tx.send(UiCommand::SendMessage {
-                                        local_id,
+                                    let now = chrono::Utc::now().timestamp_millis();
+                                    let local_id = format!("local_{now}");
+                                    let display_text = if let Some(ref q) = self.pending_reply {
+                                        let short_q: String = q.text.chars().take(80).collect();
+                                        format!("↪ {}: \"{short_q}\"\n{text}", q.sender_name)
+                                    } else {
+                                        text.clone()
+                                    };
+                                    self.pending_outbound.push(PendingOutbound {
+                                        local_id: local_id.clone(),
                                         thread_id: tid.clone(),
-                                        is_group,
-                                        text,
+                                        content: display_text,
+                                        failed: false,
                                     });
+                                    if let Some(quote) = self.pending_reply.take() {
+                                        let _ =
+                                            self.worker.cmd_tx.send(UiCommand::SendReplyMessage {
+                                                local_id,
+                                                thread_id: tid.clone(),
+                                                is_group,
+                                                text,
+                                                quote,
+                                            });
+                                    } else {
+                                        let _ = self.worker.cmd_tx.send(UiCommand::SendMessage {
+                                            local_id,
+                                            thread_id: tid.clone(),
+                                            is_group,
+                                            text,
+                                        });
+                                    }
                                 }
                             }
                             self.show_emoji_picker = false;
@@ -2642,157 +2781,306 @@ impl ZaloApp {
                                     .cloned()
                                     .collect();
 
-                                for msg in &msgs_snapshot {
-                                    if let Some(dt) = Local.timestamp_millis_opt(msg.ts_ms).single() {
-                                        let dk = (dt.year(), dt.month(), dt.day());
-                                        if prev_day_key != Some(dk) {
-                                            prev_day_key = Some(dk);
-                                            prev_sender = None;
-                                            draw_date_divider(
-                                                ui,
-                                                &format_date_divider(msg.ts_ms),
-                                                &p,
+                                // Group consecutive burst photos from the same sender (<= 2 min apart)
+                                // into sleek Zalo-style Photo Album grids!
+                                let display_groups = group_messages_with_albums(&msgs_snapshot);
+
+                                for group in &display_groups {
+                                    match group {
+                                        ChatDisplayGroup::Album(indices) => {
+                                            let first = &msgs_snapshot[indices[0]];
+                                            let last = &msgs_snapshot[*indices.last().unwrap_or(&indices[0])];
+                                            if let Some(dt) =
+                                                Local.timestamp_millis_opt(first.ts_ms).single()
+                                            {
+                                                let dk = (dt.year(), dt.month(), dt.day());
+                                                if prev_day_key != Some(dk) {
+                                                    prev_day_key = Some(dk);
+                                                    prev_sender = None;
+                                                    draw_date_divider(
+                                                        ui,
+                                                        &format_date_divider(first.ts_ms),
+                                                        &p,
+                                                    );
+                                                }
+                                            }
+                                            let same_sender_as_prev = prev_sender.as_deref()
+                                                == Some(first.sender_id.as_str());
+                                            prev_sender = Some(first.sender_id.clone());
+
+                                            let time_str = Local
+                                                .timestamp_millis_opt(last.ts_ms)
+                                                .single()
+                                                .map(|dt| dt.format("%H:%M").to_string())
+                                                .unwrap_or_default();
+                                            let send_badge = if last.is_self
+                                                && (self.acked_sent_ids.contains(&last.msg_id)
+                                                    || last.msg_id.starts_with("local_"))
+                                            {
+                                                " ✓"
+                                            } else {
+                                                ""
+                                            };
+                                            let album_msgs: Vec<&MessageRecord> = indices
+                                                .iter()
+                                                .map(|&i| &msgs_snapshot[i])
+                                                .collect();
+                                            let footer_ts = format!(
+                                                "📷 {} ảnh  •  {time_str}{send_badge}",
+                                                album_msgs.len()
                                             );
+
+                                            ui.add_space(if same_sender_as_prev { 2.0 } else { 8.0 });
+                                            if first.is_self {
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::TOP),
+                                                    |ui| {
+                                                        Frame::new()
+                                                            .fill(p.bubble_self_bg)
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                p.bubble_self_border,
+                                                            ))
+                                                            .corner_radius(CornerRadius::same(12))
+                                                            .inner_margin(Margin::same(8))
+                                                            .show(ui, |ui| {
+                                                                ui.with_layout(
+                                                                    Layout::top_down(Align::LEFT),
+                                                                    |ui| {
+                                                                        self.render_photo_album_body(
+                                                                            ui,
+                                                                            &album_msgs,
+                                                                            &footer_ts,
+                                                                            &mut actions,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            });
+                                                    },
+                                                );
+                                            } else {
+                                                ui.horizontal_top(|ui| {
+                                                    let (ava_box, _) = ui.allocate_exact_size(
+                                                        Vec2::new(32.0, 32.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    if !same_sender_as_prev {
+                                                        theme::draw_avatar(
+                                                            ui,
+                                                            ava_box.center(),
+                                                            15.0,
+                                                            &first.sender_id,
+                                                            &first.sender_name,
+                                                            false,
+                                                            self.avatars.peek(&first.sender_id),
+                                                            p.chat_bg,
+                                                        );
+                                                    }
+                                                    ui.add_space(4.0);
+                                                    ui.vertical(|ui| {
+                                                        if is_group && !same_sender_as_prev {
+                                                            ui.label(
+                                                                RichText::new(&first.sender_name)
+                                                                    .small()
+                                                                    .strong()
+                                                                    .color(theme::avatar_color_for(
+                                                                        &first.sender_id,
+                                                                    )),
+                                                            );
+                                                            ui.add_space(2.0);
+                                                        }
+                                                        Frame::new()
+                                                            .fill(p.bubble_other_bg)
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                p.bubble_other_border,
+                                                            ))
+                                                            .corner_radius(CornerRadius::same(12))
+                                                            .inner_margin(Margin::same(8))
+                                                            .show(ui, |ui| {
+                                                                ui.with_layout(
+                                                                    Layout::top_down(Align::LEFT),
+                                                                    |ui| {
+                                                                        self.render_photo_album_body(
+                                                                            ui,
+                                                                            &album_msgs,
+                                                                            &footer_ts,
+                                                                            &mut actions,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            });
+                                                    });
+                                                });
+                                            }
                                         }
-                                    }
+                                        ChatDisplayGroup::Single(idx) => {
+                                            let msg = &msgs_snapshot[*idx];
+                                            if let Some(dt) =
+                                                Local.timestamp_millis_opt(msg.ts_ms).single()
+                                            {
+                                                let dk = (dt.year(), dt.month(), dt.day());
+                                                if prev_day_key != Some(dk) {
+                                                    prev_day_key = Some(dk);
+                                                    prev_sender = None;
+                                                    draw_date_divider(
+                                                        ui,
+                                                        &format_date_divider(msg.ts_ms),
+                                                        &p,
+                                                    );
+                                                }
+                                            }
 
-                                    let same_sender_as_prev =
-                                        prev_sender.as_deref() == Some(msg.sender_id.as_str());
-                                    prev_sender = Some(msg.sender_id.clone());
+                                            let same_sender_as_prev = prev_sender.as_deref()
+                                                == Some(msg.sender_id.as_str());
+                                            prev_sender = Some(msg.sender_id.clone());
 
-                                    let time_str = Local
-                                        .timestamp_millis_opt(msg.ts_ms)
-                                        .single()
-                                        .map(|dt| dt.format("%H:%M").to_string())
-                                        .unwrap_or_default();
+                                            let time_str = Local
+                                                .timestamp_millis_opt(msg.ts_ms)
+                                                .single()
+                                                .map(|dt| dt.format("%H:%M").to_string())
+                                                .unwrap_or_default();
 
-                                    let is_photo = is_photo_msg(msg);
-                                    let is_file = is_file_msg(msg);
-                                    let send_badge = if msg.is_self
-                                        && (self.acked_sent_ids.contains(&msg.msg_id)
-                                            || msg.msg_id.starts_with("local_"))
-                                    {
-                                        " ✓"
-                                    } else {
-                                        ""
-                                    };
+                                            let is_photo = is_photo_msg(msg);
+                                            let is_file = is_file_msg(msg);
+                                            let send_badge = if msg.is_self
+                                                && (self.acked_sent_ids.contains(&msg.msg_id)
+                                                    || msg.msg_id.starts_with("local_"))
+                                            {
+                                                " ✓"
+                                            } else {
+                                                ""
+                                            };
 
-                                    ui.add_space(if same_sender_as_prev { 2.0 } else { 8.0 });
+                                            ui.add_space(if same_sender_as_prev { 2.0 } else { 8.0 });
 
-                                    if msg.is_self {
-                                        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                                            let b_resp = Frame::new()
-                                                .fill(p.bubble_self_bg)
-                                                .stroke(Stroke::new(1.0_f32, p.bubble_self_border))
-                                                .corner_radius(CornerRadius::same(12))
-                                                .inner_margin(Margin::symmetric(12, 8))
-                                                .show(ui, |ui| {
-                                                    ui.set_max_width(max_bubble_w);
-                                                    ui.with_layout(
-                                                        Layout::top_down(Align::LEFT),
-                                                        |ui| {
-                                                            self.render_bubble_body(
+                                            if msg.is_self {
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::TOP),
+                                                    |ui| {
+                                                        let b_resp = Frame::new()
+                                                            .fill(p.bubble_self_bg)
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                p.bubble_self_border,
+                                                            ))
+                                                            .corner_radius(CornerRadius::same(12))
+                                                            .inner_margin(Margin::symmetric(12, 8))
+                                                            .show(ui, |ui| {
+                                                                ui.set_max_width(max_bubble_w);
+                                                                ui.with_layout(
+                                                                    Layout::top_down(Align::LEFT),
+                                                                    |ui| {
+                                                                        self.render_bubble_body(
+                                                                            ui,
+                                                                            msg,
+                                                                            is_photo,
+                                                                            is_file,
+                                                                            &format!("{time_str}{send_badge}"),
+                                                                            p.bubble_self_text,
+                                                                            &mut actions,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            });
+                                                        if let Some(ptr) = ui.input(|i| {
+                                                            if i.pointer.secondary_clicked() {
+                                                                i.pointer.interact_pos()
+                                                            } else {
+                                                                None
+                                                            }
+                                                        }) {
+                                                            if b_resp.response.rect.contains(ptr) {
+                                                                actions.open_menu =
+                                                                    Some((msg.clone(), ptr));
+                                                            }
+                                                        }
+                                                        self.render_bubble_action_strip(
+                                                            ui,
+                                                            msg,
+                                                            &mut actions,
+                                                        );
+                                                    },
+                                                );
+                                            } else {
+                                                ui.horizontal_top(|ui| {
+                                                    let (ava_box, _) = ui.allocate_exact_size(
+                                                        Vec2::new(32.0, 32.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    if !same_sender_as_prev {
+                                                        theme::draw_avatar(
+                                                            ui,
+                                                            ava_box.center(),
+                                                            15.0,
+                                                            &msg.sender_id,
+                                                            &msg.sender_name,
+                                                            false,
+                                                            self.avatars.peek(&msg.sender_id),
+                                                            p.chat_bg,
+                                                        );
+                                                    }
+                                                    ui.add_space(4.0);
+                                                    ui.vertical(|ui| {
+                                                        if is_group && !same_sender_as_prev {
+                                                            ui.label(
+                                                                RichText::new(&msg.sender_name)
+                                                                    .small()
+                                                                    .strong()
+                                                                    .color(theme::avatar_color_for(
+                                                                        &msg.sender_id,
+                                                                    )),
+                                                            );
+                                                            ui.add_space(2.0);
+                                                        }
+                                                        ui.horizontal_top(|ui| {
+                                                            let b_resp = Frame::new()
+                                                                .fill(p.bubble_other_bg)
+                                                                .stroke(Stroke::new(
+                                                                    1.0_f32,
+                                                                    p.bubble_other_border,
+                                                                ))
+                                                                .corner_radius(CornerRadius::same(12))
+                                                                .inner_margin(Margin::symmetric(12, 8))
+                                                                .show(ui, |ui| {
+                                                                    ui.set_max_width(max_bubble_w);
+                                                                    ui.with_layout(
+                                                                        Layout::top_down(Align::LEFT),
+                                                                        |ui| {
+                                                                            self.render_bubble_body(
+                                                                                ui,
+                                                                                msg,
+                                                                                is_photo,
+                                                                                is_file,
+                                                                                &time_str,
+                                                                                p.bubble_other_text,
+                                                                                &mut actions,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                });
+                                                            if let Some(ptr) = ui.input(|i| {
+                                                                if i.pointer.secondary_clicked() {
+                                                                    i.pointer.interact_pos()
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            }) {
+                                                                if b_resp.response.rect.contains(ptr) {
+                                                                    actions.open_menu =
+                                                                        Some((msg.clone(), ptr));
+                                                                }
+                                                            }
+                                                            self.render_bubble_action_strip(
                                                                 ui,
                                                                 msg,
-                                                                is_photo,
-                                                                is_file,
-                                                                &format!("{time_str}{send_badge}"),
-                                                                p.bubble_self_text,
                                                                 &mut actions,
                                                             );
-                                                        },
-                                                    );
-                                                });
-                                            if let Some(ptr) = ui.input(|i| {
-                                                if i.pointer.secondary_clicked() {
-                                                    i.pointer.interact_pos()
-                                                } else {
-                                                    None
-                                                }
-                                            }) {
-                                                if b_resp.response.rect.contains(ptr) {
-                                                    actions.open_menu = Some((msg.clone(), ptr));
-                                                }
-                                            }
-                                            self.render_bubble_action_strip(ui, msg, &mut actions);
-                                        });
-                                    } else {
-                                        ui.horizontal_top(|ui| {
-                                            let (ava_box, _) = ui.allocate_exact_size(
-                                                Vec2::new(32.0, 32.0),
-                                                Sense::hover(),
-                                            );
-                                            if !same_sender_as_prev {
-                                                theme::draw_avatar(
-                                                    ui,
-                                                    ava_box.center(),
-                                                    15.0,
-                                                    &msg.sender_id,
-                                                    &msg.sender_name,
-                                                    false,
-                                                    self.avatars.peek(&msg.sender_id),
-                                                    p.chat_bg,
-                                                );
-                                            }
-                                            ui.add_space(4.0);
-                                            ui.vertical(|ui| {
-                                                if is_group && !same_sender_as_prev {
-                                                    ui.label(
-                                                        RichText::new(&msg.sender_name)
-                                                            .small()
-                                                            .strong()
-                                                            .color(theme::avatar_color_for(
-                                                                &msg.sender_id,
-                                                            )),
-                                                    );
-                                                    ui.add_space(2.0);
-                                                }
-                                                ui.horizontal_top(|ui| {
-                                                    let b_resp = Frame::new()
-                                                        .fill(p.bubble_other_bg)
-                                                        .stroke(Stroke::new(
-                                                            1.0_f32,
-                                                            p.bubble_other_border,
-                                                        ))
-                                                        .corner_radius(CornerRadius::same(12))
-                                                        .inner_margin(Margin::symmetric(12, 8))
-                                                        .show(ui, |ui| {
-                                                            ui.set_max_width(max_bubble_w);
-                                                            ui.with_layout(
-                                                                Layout::top_down(Align::LEFT),
-                                                                |ui| {
-                                                                    self.render_bubble_body(
-                                                                        ui,
-                                                                        msg,
-                                                                        is_photo,
-                                                                        is_file,
-                                                                        &time_str,
-                                                                        p.bubble_other_text,
-                                                                        &mut actions,
-                                                                    );
-                                                                },
-                                                            );
                                                         });
-                                                    if let Some(ptr) = ui.input(|i| {
-                                                        if i.pointer.secondary_clicked() {
-                                                            i.pointer.interact_pos()
-                                                        } else {
-                                                            None
-                                                        }
-                                                    }) {
-                                                        if b_resp.response.rect.contains(ptr) {
-                                                            actions.open_menu =
-                                                                Some((msg.clone(), ptr));
-                                                        }
-                                                    }
-                                                    self.render_bubble_action_strip(
-                                                        ui,
-                                                        msg,
-                                                        &mut actions,
-                                                    );
+                                                    });
                                                 });
-                                            });
-                                        });
+                                            }
+                                        }
                                     }
                                 }
 
@@ -2896,6 +3184,97 @@ impl ZaloApp {
                         .send(UiCommand::VotePoll { poll_id, option_ids });
                 }
             });
+    }
+
+    /// Render a Zalo-style multi-photo Album grid (2-col for 2 or 4 photos, 3-col for 3 or 5+ photos)
+    /// with zero-distortion center-cropped square tiles, Lightbox click, and right-click menu per photo.
+    fn render_photo_album_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        photos: &[&MessageRecord],
+        footer_ts: &str,
+        actions: &mut BubbleActions,
+    ) {
+        let p = self.palette;
+        let count = photos.len();
+        let (cols, tile_sz) = match count {
+            2 => (2usize, 162.0_f32),
+            4 => (2usize, 154.0_f32),
+            _ => (3usize, 112.0_f32),
+        };
+        let gap = 4.0_f32;
+        let mut thumb_reqs: Vec<String> = Vec::new();
+
+        for row_chunk in photos.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for msg in row_chunk {
+                    let (tile_rect, resp) =
+                        ui.allocate_exact_size(Vec2::splat(tile_sz), Sense::click());
+                    ui.painter()
+                        .rect_filled(tile_rect, CornerRadius::same(8), p.input_bg);
+
+                    let mut painted = false;
+                    if let Some(ref th) = msg.thumb_hash {
+                        if let Some(tex) = self.textures.get(th) {
+                            let uv = center_crop_square_uv(tex.size_vec2());
+                            ui.painter()
+                                .image(tex.id(), tile_rect, uv, Color32::WHITE);
+                            painted = true;
+                        } else if self.textures.mark_requested(th) {
+                            thumb_reqs.push(th.clone());
+                        }
+                    }
+                    if !painted {
+                        ui.painter().text(
+                            tile_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "📷",
+                            egui::FontId::proportional(20.0),
+                            p.text_muted,
+                        );
+                    }
+                    if resp.hovered() {
+                        ui.painter().rect_stroke(
+                            tile_rect,
+                            CornerRadius::same(8),
+                            Stroke::new(2.0_f32, p.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        actions.open_lightbox_key = Some((
+                            msg.media_hash.clone(),
+                            msg.media_url.clone().or_else(|| msg.media_thumb_url.clone()),
+                            msg.media_filename
+                                .clone()
+                                .unwrap_or_else(|| "image.jpg".into()),
+                        ));
+                    }
+                    if let Some(ptr) = ui.input(|i| {
+                        if i.pointer.secondary_clicked() {
+                            i.pointer.interact_pos()
+                        } else {
+                            None
+                        }
+                    }) {
+                        if tile_rect.contains(ptr) {
+                            actions.open_menu = Some(((*msg).clone(), ptr));
+                        }
+                    }
+                }
+            });
+            ui.add_space(gap);
+        }
+
+        for th in thumb_reqs {
+            let _ = self.worker.cmd_tx.send(UiCommand::RequestThumbnail(th));
+        }
+
+        ui.label(RichText::new(footer_ts).size(10.5).color(p.text_muted));
     }
 
     fn render_info_drawer(&mut self, ctx: &egui::Context, tid: &str) {
@@ -6760,6 +7139,79 @@ fn extract_urls(text: &str) -> Vec<String> {
                 out.push(url);
             }
         }
+    }
+    out
+}
+
+fn center_crop_square_uv(size: Vec2) -> Rect {
+    if size.x <= 0.0 || size.y <= 0.0 {
+        return Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+    }
+    if size.x > size.y {
+        let ratio = size.y / size.x;
+        let margin = (1.0 - ratio) * 0.5;
+        Rect::from_min_max(Pos2::new(margin, 0.0), Pos2::new(1.0 - margin, 1.0))
+    } else if size.y > size.x {
+        let ratio = size.x / size.y;
+        let margin = (1.0 - ratio) * 0.5;
+        Rect::from_min_max(Pos2::new(0.0, margin), Pos2::new(1.0, 1.0 - margin))
+    } else {
+        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0))
+    }
+}
+
+fn group_messages_with_albums(msgs: &[MessageRecord]) -> Vec<ChatDisplayGroup> {
+    let mut out = Vec::with_capacity(msgs.len());
+    let mut i = 0usize;
+    while i < msgs.len() {
+        let m = &msgs[i];
+        let eligible = is_photo_msg(m)
+            && !m.is_recalled
+            && !m.content.starts_with("↪ ")
+            && (m.media_url.is_some() || m.media_thumb_url.is_some() || m.thumb_hash.is_some());
+        if !eligible {
+            out.push(ChatDisplayGroup::Single(i));
+            i += 1;
+            continue;
+        }
+        let mut run = vec![i];
+        let first_day = Local
+            .timestamp_millis_opt(m.ts_ms)
+            .single()
+            .map(|dt| (dt.year(), dt.month(), dt.day()));
+        let mut prev_ts = m.ts_ms;
+        let mut j = i + 1;
+        while j < msgs.len() && run.len() < 12 {
+            let next = &msgs[j];
+            let next_eligible = is_photo_msg(next)
+                && !next.is_recalled
+                && !next.content.starts_with("↪ ")
+                && next.sender_id == m.sender_id
+                && next.is_self == m.is_self
+                && (next.media_url.is_some()
+                    || next.media_thumb_url.is_some()
+                    || next.thumb_hash.is_some())
+                && (next.ts_ms - prev_ts).abs() <= 120_000;
+            if !next_eligible {
+                break;
+            }
+            let next_day = Local
+                .timestamp_millis_opt(next.ts_ms)
+                .single()
+                .map(|dt| (dt.year(), dt.month(), dt.day()));
+            if next_day != first_day {
+                break;
+            }
+            run.push(j);
+            prev_ts = next.ts_ms;
+            j += 1;
+        }
+        if run.len() >= 2 {
+            out.push(ChatDisplayGroup::Album(run));
+        } else {
+            out.push(ChatDisplayGroup::Single(i));
+        }
+        i = j;
     }
     out
 }
