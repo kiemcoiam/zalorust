@@ -251,6 +251,7 @@ pub struct ZaloApp {
     // Chat state
     threads: Vec<ThreadRecord>,
     selected_thread: Option<String>,
+    loading_thread: bool,
     messages: Vec<MessageRecord>,
     thread_media: Vec<MessageRecord>,
     composer: String,
@@ -350,6 +351,7 @@ impl ZaloApp {
             qr_matrix: None,
             threads: Vec::new(),
             selected_thread: None,
+            loading_thread: false,
             messages: Vec::new(),
             thread_media: Vec::new(),
             composer: String::new(),
@@ -522,6 +524,7 @@ impl ZaloApp {
                         self.pending_outbound
                             .retain(|p| p.thread_id != thread_id || !known_ids.contains(p.local_id.as_str()));
                         self.messages = messages;
+                        self.loading_thread = false;
                     }
                 }
                 WorkerEvent::ThreadMediaLoaded { thread_id, items } => {
@@ -1030,7 +1033,15 @@ impl ZaloApp {
     }
 
     fn select_thread(&mut self, tid: String) {
+        let changed = self.selected_thread.as_deref() != Some(tid.as_str());
         self.selected_thread = Some(tid.clone());
+        if changed {
+            // Immediately clear previous thread's messages so Thread A's content
+            // can never remain visible under Thread B's header while loading.
+            self.messages.clear();
+            self.thread_media.clear();
+            self.loading_thread = true;
+        }
         self.messages_limit = 200;
         self.pending_reply = None;
         self.pending_edit = None;
@@ -2265,18 +2276,25 @@ impl ZaloApp {
                                 if self.messages.is_empty() && pending_for_thread.is_empty() {
                                     ui.add_space(60.0);
                                     ui.vertical_centered(|ui| {
-                                        ui.label(
-                                            RichText::new("Chưa có tin nhắn nào được lưu cục bộ.")
-                                                .color(p.text_secondary),
-                                        );
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new(
-                                                "Bấm '⬆ Tải thêm tin cũ' ở góc trên phải hoặc gửi tin nhắn mới.",
-                                            )
-                                            .small()
-                                            .color(p.text_muted),
-                                        );
+                                        if self.loading_thread {
+                                            ui.label(
+                                                RichText::new("⏳ Đang tải nội dung cuộc trò chuyện...")
+                                                    .color(p.text_secondary),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                RichText::new("Chưa có tin nhắn nào được lưu cục bộ.")
+                                                    .color(p.text_secondary),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new(
+                                                    "Bấm '⬆ Tải thêm tin cũ' ở góc trên phải hoặc gửi tin nhắn mới.",
+                                                )
+                                                .small()
+                                                .color(p.text_muted),
+                                            );
+                                        }
                                     });
                                     return;
                                 }
@@ -2285,7 +2303,12 @@ impl ZaloApp {
                                 let max_bubble_w = (avail_w * 0.68).clamp(220.0, 560.0);
                                 let mut prev_day_key: Option<(i32, u32, u32)> = None;
                                 let mut prev_sender: Option<String> = None;
-                                let msgs_snapshot = self.messages.clone();
+                                let msgs_snapshot: Vec<MessageRecord> = self
+                                    .messages
+                                    .iter()
+                                    .filter(|m| m.thread_id == tid)
+                                    .cloned()
+                                    .collect();
 
                                 for msg in &msgs_snapshot {
                                     if let Some(dt) = Local.timestamp_millis_opt(msg.ts_ms).single() {

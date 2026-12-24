@@ -405,8 +405,16 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                     sync_directory(&session, &store, &emit).await;
                 }
 
+                // Instant zero-network SQLite repair (<50ms): align all 1-1 sent messages to RIGHT
+                // before the first UI frame renders, then resolve group member names asynchronously.
+                let _ = store.repair_synced_senders(
+                    &info.uin,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                );
+
                 // Auto-repair any previously synced messages carrying unresolved global sender IDs
-                // (e.g. `SN0VA6...`) or misaligned 1-1 `is_self` flags, non-blocking in background.
+                // (e.g. `SN0VA6...`) or group member names, non-blocking in background.
                 spawn_background_sender_repair(
                     session.clone(),
                     store.list_unresolved_global_senders(400).unwrap_or_default(),
@@ -473,6 +481,8 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
 
             loop {
                 tokio::select! {
+                    biased;
+
                     Some(cmd) = cmd_rx.recv() => {
                         match cmd {
                             UiCommand::ReLoginQr => {
@@ -608,12 +618,6 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                     emit(WorkerEvent::MessagesLoaded {
                                         thread_id: tid.clone(),
                                         messages: msgs,
-                                    });
-                                }
-                                if let Ok(media_items) = store.list_thread_media(&tid, 120) {
-                                    emit(WorkerEvent::ThreadMediaLoaded {
-                                        thread_id: tid,
-                                        items: media_items,
                                     });
                                 }
                                 if let Ok(threads) = store.list_threads(300) {
