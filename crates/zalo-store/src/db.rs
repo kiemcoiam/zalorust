@@ -137,7 +137,9 @@ impl MessageStore {
         self.ensure_column("media_blobs", "retry_count", "INTEGER NOT NULL DEFAULT 0")?;
 
         self.conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_media_blobs_vault_status
+            "CREATE INDEX IF NOT EXISTS idx_messages_sender_id
+                ON messages(sender_id);
+             CREATE INDEX IF NOT EXISTS idx_media_blobs_vault_status
                 ON media_blobs(vault_status, retry_count, created_ts_ms ASC);
              UPDATE messages
                 SET content = '📊 [Bình chọn nhóm]'
@@ -637,18 +639,40 @@ pub fn format_sidebar_preview(
                 )?;
             }
 
-            // 4. Fill real display names for numeric group senders that still show raw numeric IDs
-            {
-                let mut stmt_name = self.conn.prepare_cached(
-                    "UPDATE messages
-                     SET sender_name = ?2
-                     WHERE sender_id = ?1
-                       AND is_self = 0
-                       AND (sender_name = ?1 OR length(sender_name) >= 20 AND sender_name GLOB '*[A-Z]*')",
-                )?;
-                for (uid, name) in uid_to_name {
-                    if !name.is_empty() && uid != own_uid {
-                        updated += stmt_name.execute(params![uid, name])?;
+            // 4. Fill real display names ONLY for numeric group senders that actually still
+            //    carry raw numeric/global placeholder names (avoiding 1,200+ redundant updates).
+            if !uid_to_name.is_empty() {
+                let unnamed_uids: Vec<String> = {
+                    let mut stmt_find = self.conn.prepare(
+                        "SELECT DISTINCT sender_id
+                         FROM messages
+                         WHERE is_self = 0
+                           AND (sender_name = sender_id
+                                OR (length(sender_name) >= 20 AND sender_name GLOB '*[A-Z]*'))
+                         LIMIT 2000",
+                    )?;
+                    let rows: Vec<_> = stmt_find
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .filter_map(Result::ok)
+                        .collect();
+                    rows
+                };
+                if !unnamed_uids.is_empty() {
+                    let mut stmt_name = self.conn.prepare_cached(
+                        "UPDATE messages
+                         SET sender_name = ?2
+                         WHERE sender_id = ?1
+                           AND is_self = 0
+                           AND (sender_name = ?1 OR (length(sender_name) >= 20 AND sender_name GLOB '*[A-Z]*'))",
+                    )?;
+                    for uid in unnamed_uids {
+                        if uid != own_uid {
+                            if let Some(name) = uid_to_name.get(&uid) {
+                                if !name.is_empty() {
+                                    updated += stmt_name.execute(params![uid, name])?;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -753,8 +777,45 @@ pub fn format_sidebar_preview(
         Ok(())
     }
 
-    /// Apply a real-time incoming WebSocket reaction to the target message (`msg_id` or `cli_msg_id`)
-    /// and update the thread's sidebar `last_preview` (e.g. `Em💕 đã thả ❤️ vào tin nhắn`).
+    /// Look up the best known display name for a numeric UID from `threads` or recent `messages`.
+    pub fn lookup_sender_display_name(&self, uid: &str) -> Option<String> {
+        if uid.trim().is_empty() {
+            return None;
+        }
+        if let Ok(Some(name)) = self
+            .conn
+            .query_row(
+                "SELECT name FROM threads WHERE id = ?1 AND name != '' AND name != ?1 LIMIT 1",
+                params![uid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            return Some(name);
+        }
+        self.conn
+            .query_row(
+                "SELECT sender_name FROM messages
+                 WHERE sender_id = ?1
+                   AND is_self = 0
+                   AND sender_name != ''
+                   AND sender_name != ?1
+                   AND NOT (length(sender_name) >= 20 AND sender_name GLOB '*[A-Z]*')
+                 ORDER BY ts_ms DESC
+                 LIMIT 1",
+                params![uid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Apply a real-time incoming WebSocket reaction to the target message (`msg_id` or `cli_msg_id`).
+    ///
+    /// - Always updates `reactions_json` on the target message bubble so group/1-1 counts stay accurate.
+    /// - ONLY updates `threads.last_preview` when someone reacts to **our own message** (`is_self = 1`),
+    ///   never spamming the sidebar when two other group members react to each other's messages.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_incoming_reaction(
         &self,
@@ -766,12 +827,12 @@ pub fn format_sidebar_preview(
         preview_text: Option<&str>,
         ts_ms: i64,
     ) -> Result<bool> {
-        let found: Option<(String, Option<String>)> = if !target_msg_id.is_empty() {
+        let found: Option<(String, bool, Option<String>)> = if !target_msg_id.is_empty() {
             self.conn
                 .query_row(
-                    "SELECT msg_id, reactions_json FROM messages WHERE msg_id = ?1",
+                    "SELECT msg_id, is_self, reactions_json FROM messages WHERE msg_id = ?1",
                     params![target_msg_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?)),
                 )
                 .optional()?
         } else {
@@ -783,9 +844,9 @@ pub fn format_sidebar_preview(
             } else {
                 self.conn
                     .query_row(
-                        "SELECT msg_id, reactions_json FROM messages WHERE thread_id = ?1 AND cli_msg_id = ?2 LIMIT 1",
+                        "SELECT msg_id, is_self, reactions_json FROM messages WHERE thread_id = ?1 AND cli_msg_id = ?2 LIMIT 1",
                         params![thread_id, target_cli_msg_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?)),
                     )
                     .optional()
                     .ok()
@@ -794,7 +855,9 @@ pub fn format_sidebar_preview(
         });
 
         let mut changed = false;
-        if let Some((real_msg_id, existing)) = found {
+        let mut target_is_own_msg = false;
+        if let Some((real_msg_id, is_self, existing)) = found {
+            target_is_own_msg = is_self;
             let mut counts: HashMap<String, i64> = existing
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok())
@@ -817,16 +880,19 @@ pub fn format_sidebar_preview(
             changed = true;
         }
 
-        if let Some(prev) = preview_text {
-            if !prev.is_empty() && !is_remove {
-                self.conn.execute(
-                    "UPDATE threads
-                     SET last_preview = CASE WHEN ?3 >= last_ts_ms THEN ?2 ELSE last_preview END,
-                         last_ts_ms = MAX(last_ts_ms, ?3)
-                     WHERE id = ?1",
-                    params![thread_id, prev, ts_ms],
-                )?;
-                changed = true;
+        // Only update the sidebar preview when someone reacts to OUR OWN message.
+        if target_is_own_msg && !is_remove {
+            if let Some(prev) = preview_text {
+                if !prev.is_empty() {
+                    self.conn.execute(
+                        "UPDATE threads
+                         SET last_preview = CASE WHEN ?3 >= last_ts_ms THEN ?2 ELSE last_preview END,
+                             last_ts_ms = MAX(last_ts_ms, ?3)
+                         WHERE id = ?1",
+                        params![thread_id, prev, ts_ms],
+                    )?;
+                    changed = true;
+                }
             }
         }
         Ok(changed)

@@ -406,26 +406,31 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                 }
 
                 // Instant zero-network SQLite repair (<50ms): align all 1-1 sent messages to RIGHT
-                // before the first UI frame renders, then resolve group member names asynchronously.
+                // and fill any unnamed numeric group senders from known local directory names.
+                let known_dir_names: HashMap<String, String> = store
+                    .list_threads(2000)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|t| (t.id, t.name))
+                    .collect();
                 let _ = store.repair_synced_senders(
                     &info.uin,
                     &HashMap::new(),
-                    &HashMap::new(),
+                    &known_dir_names,
                 );
 
-                // Auto-repair any previously synced messages carrying unresolved global sender IDs
-                // (e.g. `SN0VA6...`) or group member names, non-blocking in background.
-                spawn_background_sender_repair(
-                    session.clone(),
-                    store.list_unresolved_global_senders(400).unwrap_or_default(),
-                    store
-                        .list_threads(2000)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|t| (t.id, t.name))
-                        .collect(),
-                    cmd_tx_self.clone(),
-                );
+                // Only spawn background network repair if unresolved global sender IDs
+                // (e.g. `SN0VA6...`) actually exist in SQLite — avoids redundant startup scans!
+                let unresolved_globals =
+                    store.list_unresolved_global_senders(400).unwrap_or_default();
+                if !unresolved_globals.is_empty() {
+                    spawn_background_sender_repair(
+                        session.clone(),
+                        unresolved_globals,
+                        known_dir_names,
+                        cmd_tx_self.clone(),
+                    );
+                }
             }
 
             if let Ok(threads) = store.list_threads(300) {
@@ -2286,22 +2291,35 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                             let mut react_changed = false;
                             let mut touched_active = false;
                             for re in react_evs {
-                                let who = if re.is_self {
-                                    "Bạn".to_string()
-                                } else if !re.sender_name.is_empty() {
-                                    re.sender_name.clone()
-                                } else if let Some(n) = thread_names.get(&re.sender_id) {
-                                    n.clone()
-                                } else if !re.is_group {
-                                    thread_names
-                                        .get(&re.thread_id)
-                                        .cloned()
-                                        .unwrap_or_else(|| "Đối phương".into())
+                                let preview_opt = if re.is_self || re.is_remove {
+                                    None
                                 } else {
-                                    "Thành viên".into()
+                                    let who = if !re.sender_name.is_empty() {
+                                        re.sender_name.clone()
+                                    } else if let Some(n) =
+                                        store.lookup_sender_display_name(&re.sender_id)
+                                    {
+                                        n
+                                    } else if let Some(n) = thread_names.get(&re.sender_id) {
+                                        n.clone()
+                                    } else if !re.is_group {
+                                        thread_names
+                                            .get(&re.thread_id)
+                                            .cloned()
+                                            .unwrap_or_else(|| "Đối phương".into())
+                                    } else {
+                                        String::new()
+                                    };
+                                    if who.is_empty() {
+                                        None
+                                    } else {
+                                        let short_who: String = who.chars().take(18).collect();
+                                        Some(format!(
+                                            "{short_who} đã thả {} vào tin nhắn của bạn",
+                                            re.emoji
+                                        ))
+                                    }
                                 };
-                                let short_who: String = who.chars().take(18).collect();
-                                let preview = format!("{short_who} đã thả {} vào tin nhắn", re.emoji);
                                 if store
                                     .apply_incoming_reaction(
                                         &re.thread_id,
@@ -2309,7 +2327,7 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                         &re.target_cli_msg_id,
                                         &re.reaction_key,
                                         re.is_remove,
-                                        Some(&preview),
+                                        preview_opt.as_deref(),
                                         re.ts_ms,
                                     )
                                     .unwrap_or(false)
@@ -2692,9 +2710,9 @@ async fn sync_directory<F: Fn(WorkerEvent)>(session: &Session, store: &MessageSt
         }
     }
 
-    // Preload latest messages across up to 75 active 1-1 & group threads (`get-last-msgs`)
+    // Preload latest messages across up to 100 active 1-1 & group threads (`get-last-msgs`)
     let mut preloaded_count = 0usize;
-    if let Ok(all_threads) = store.list_threads(75) {
+    if let Ok(all_threads) = store.list_threads(100) {
         let pairs: Vec<(String, bool)> = all_threads
             .iter()
             .map(|t| (t.id.clone(), t.is_group))

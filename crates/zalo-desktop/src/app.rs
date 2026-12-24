@@ -1430,6 +1430,7 @@ impl ZaloApp {
                 let mut select_id: Option<String> = None;
                 let mut thread_cmds: Vec<UiCommand> = Vec::new();
                 let mut avatar_requests: Vec<(String, String)> = Vec::new();
+                let mut sidebar_emoji_reqs: Vec<String> = Vec::new();
 
                 egui::ScrollArea::vertical()
                     .id_salt("thread_list_scroll")
@@ -1471,6 +1472,8 @@ impl ZaloApp {
                                     is_sel,
                                     self.avatars.peek(&t.id),
                                     None,
+                                    &self.emoji_textures,
+                                    &mut sidebar_emoji_reqs,
                                     &p,
                                 );
                                 if resp.clicked() {
@@ -1546,6 +1549,8 @@ impl ZaloApp {
                                     is_sel,
                                     self.avatars.peek(&thread.id),
                                     typing_preview.as_deref(),
+                                    &self.emoji_textures,
+                                    &mut sidebar_emoji_reqs,
                                     &p,
                                 );
                                 if resp.clicked() {
@@ -1567,6 +1572,9 @@ impl ZaloApp {
 
                 for (id, url) in avatar_requests {
                     self.request_avatar_if_needed(&id, Some(&url));
+                }
+                for cp in sidebar_emoji_reqs {
+                    self.ensure_emoji_requested(&cp);
                 }
                 for cmd in thread_cmds {
                     let _ = self.worker.cmd_tx.send(cmd);
@@ -1705,6 +1713,7 @@ impl ZaloApp {
                 egui::TopBottomPanel::top("chat_header")
                     .frame(header_frame)
                     .show_inside(ui, |ui| {
+                        let mut header_emoji_reqs: Vec<String> = Vec::new();
                         ui.horizontal(|ui| {
                             let (ava_r, _) =
                                 ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
@@ -1721,16 +1730,38 @@ impl ZaloApp {
                             ui.add_space(6.0);
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(&thread_title)
-                                            .size(15.5)
-                                            .strong()
-                                            .color(p.text_primary),
-                                    );
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    for seg in emoji::split_text_and_emojis(&thread_title) {
+                                        match seg {
+                                            TextSegment::Text(t) => {
+                                                ui.label(
+                                                    RichText::new(t)
+                                                        .size(15.5)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                );
+                                            }
+                                            TextSegment::Emoji { raw, codepoint } => {
+                                                if let Some(tex) = self.emoji_textures.get(&codepoint) {
+                                                    ui.image((tex.id(), Vec2::splat(16.5)));
+                                                } else {
+                                                    header_emoji_reqs.push(codepoint);
+                                                    ui.label(
+                                                        RichText::new(raw)
+                                                            .size(15.5)
+                                                            .strong()
+                                                            .color(p.text_primary),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
                                     if is_pinned {
+                                        ui.add_space(4.0);
                                         ui.label(RichText::new("📌").small().color(p.accent));
                                     }
                                     if is_muted {
+                                        ui.add_space(2.0);
                                         ui.label(RichText::new("🔕").small().color(p.text_muted));
                                     }
                                 });
@@ -1811,6 +1842,9 @@ impl ZaloApp {
                                 }
                             });
                         });
+                        for cp in header_emoji_reqs {
+                            self.ensure_emoji_requested(&cp);
+                        }
                     });
 
                 // Optional Pinned Message Banner right below thread header
@@ -5484,7 +5518,7 @@ impl ZaloApp {
                                             let can_start = self.logged_in
                                                 && matches!(self.ws_status, LinkStatus::Online)
                                                 && !self.phone_sync_progress.running;
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
                                                 let start_btn = Button::new(
                                                     RichText::new("📱 Bắt đầu đồng bộ từ điện thoại")
                                                         .color(Color32::WHITE)
@@ -5493,12 +5527,39 @@ impl ZaloApp {
                                                 .fill(if can_start { p.accent } else { p.text_muted })
                                                 .min_size(Vec2::new(240.0, 34.0));
                                                 if ui.add_enabled(can_start, start_btn).clicked() {
+                                                    self.phone_sync_progress.running = true;
+                                                    self.phone_sync_progress.progress = 0.04;
+                                                    self.phone_sync_progress.status =
+                                                        "⏳ Đang gửi lệnh đồng bộ tới máy chủ Zalo & iPhone..."
+                                                            .into();
                                                     let _ = self.worker.cmd_tx.send(
                                                         UiCommand::StartPhoneSync {
                                                             max_conversations: self
                                                                 .phone_sync_limit,
                                                         },
                                                     );
+                                                }
+                                                let cloud_btn = Button::new(
+                                                    RichText::new("⚡ Tải nhanh tin mới (Zalo Cloud)")
+                                                        .color(p.text_primary),
+                                                )
+                                                .fill(p.input_bg)
+                                                .min_size(Vec2::new(220.0, 34.0));
+                                                if ui
+                                                    .add_enabled(
+                                                        self.logged_in
+                                                            && !self.phone_sync_progress.running,
+                                                        cloud_btn,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.status_banner =
+                                                        "Đang kéo tin mới nhất & cập nhật danh bạ từ Zalo Cloud..."
+                                                            .into();
+                                                    let _ = self
+                                                        .worker
+                                                        .cmd_tx
+                                                        .send(UiCommand::RefreshDirectory);
                                                 }
                                                 if self.phone_sync_progress.running {
                                                     let stop_btn = Button::new(
@@ -5516,6 +5577,18 @@ impl ZaloApp {
                                                     }
                                                 }
                                             });
+                                            if self.logged_in
+                                                && !matches!(self.ws_status, LinkStatus::Online)
+                                            {
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new(
+                                                        "⚠ ZaloBT đang kết nối lại WebSocket — chờ biểu tượng Trực tuyến (xanh) để bật nút đồng bộ điện thoại.",
+                                                    )
+                                                    .small()
+                                                    .color(p.warn_amber),
+                                                );
+                                            }
 
                                             ui.add_space(10.0);
                                             if self.phone_sync_progress.running
@@ -5879,12 +5952,65 @@ fn is_file_msg(msg: &MessageRecord) -> bool {
         || msg.msg_type == "chat.voice"
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paint_text_with_twemoji(
+    painter: &egui::Painter,
+    pos: Pos2,
+    text: &str,
+    font_size: f32,
+    color: Color32,
+    max_x: f32,
+    emoji_textures: &HashMap<String, TextureHandle>,
+    emoji_reqs: &mut Vec<String>,
+) {
+    let font_id = egui::FontId::proportional(font_size);
+    let mut cur_x = pos.x;
+    let img_sz = (font_size * 1.08).clamp(12.0, 18.0);
+    let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+    for seg in emoji::split_text_and_emojis(text) {
+        if cur_x >= max_x {
+            break;
+        }
+        match seg {
+            TextSegment::Text(t) => {
+                if t.is_empty() {
+                    continue;
+                }
+                let galley = painter.layout_no_wrap(t.to_string(), font_id.clone(), color);
+                let w = galley.size().x;
+                painter.galley(Pos2::new(cur_x, pos.y), galley, color);
+                cur_x += w;
+            }
+            TextSegment::Emoji { raw, codepoint } => {
+                if let Some(tex) = emoji_textures.get(&codepoint) {
+                    let y_off = (font_size - img_sz) * 0.5 + 1.0;
+                    let rect = Rect::from_min_size(
+                        Pos2::new(cur_x + 1.0, pos.y + y_off),
+                        Vec2::splat(img_sz),
+                    );
+                    painter.image(tex.id(), rect, uv, Color32::WHITE);
+                    cur_x += img_sz + 2.5;
+                } else {
+                    emoji_reqs.push(codepoint);
+                    let galley = painter.layout_no_wrap(raw.to_string(), font_id.clone(), color);
+                    let w = galley.size().x;
+                    painter.galley(Pos2::new(cur_x, pos.y), galley, color);
+                    cur_x += w;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_thread_card(
     ui: &mut egui::Ui,
     thread: &ThreadRecord,
     selected: bool,
     avatar_tex: Option<&TextureHandle>,
     typing_preview: Option<&str>,
+    emoji_textures: &HashMap<String, TextureHandle>,
+    emoji_reqs: &mut Vec<String>,
     p: &Palette,
 ) -> egui::Response {
     let desired = Vec2::new(ui.available_width(), 66.0);
@@ -5935,12 +6061,15 @@ fn draw_thread_card(
     let display_name = truncate_chars(&format!("{flags_prefix}{}", thread.name), max_name_chars);
 
     let name_pos = Pos2::new(text_left, card_rect.min.y + 13.0);
-    painter.text(
+    paint_text_with_twemoji(
+        painter,
         name_pos,
-        Align2::LEFT_TOP,
-        display_name,
-        egui::FontId::proportional(14.0),
+        &display_name,
+        14.0,
         p.text_primary,
+        text_right - ts_width,
+        emoji_textures,
+        emoji_reqs,
     );
 
     if !ts_str.is_empty() {
@@ -5979,12 +6108,15 @@ fn draw_thread_card(
         (truncate_chars(&preview_clean, max_prev_chars), col)
     };
 
-    painter.text(
+    paint_text_with_twemoji(
+        painter,
         Pos2::new(text_left, card_rect.min.y + 35.0),
-        Align2::LEFT_TOP,
-        preview_shown,
-        egui::FontId::proportional(12.5),
+        &preview_shown,
+        12.5,
         preview_color,
+        text_right - unread_reserve,
+        emoji_textures,
+        emoji_reqs,
     );
 
     if thread.unread_count > 0 {
