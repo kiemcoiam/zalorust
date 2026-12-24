@@ -30,7 +30,8 @@ pub const SYNC2_MAX_QUERIES_PER_REQUEST: usize = 25;
 pub const SYNC2_MAX_TS_RANGE_END: i64 = 9_007_199_254_740_991;
 pub const SYNC2_DEFAULT_BATCH_SIZE: u32 = 2_000;
 pub const MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
-const SYNC_GID_CHUNK_SIZE: usize = 100;
+/// Keep GET `/api/gid/decrypt?params=...` safely under 1.5 KB to avoid HTTP 414 URI Too Long.
+const SYNC_GID_CHUNK_SIZE: usize = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sync2RequestType {
@@ -386,7 +387,7 @@ pub fn extract_sync_control_events(cmd: u16, payload: &Value) -> Vec<SyncControl
     out
 }
 
-/// Resolve base32 global noised IDs via `GET {profile}/api/gid/decrypt` in 100-ID chunks.
+/// Resolve base32 global noised IDs via `GET {profile}/api/gid/decrypt` in 25-ID chunks.
 pub async fn decrypt_global_noise_ids(
     session: &Session,
     global_uids: &[String],
@@ -400,20 +401,102 @@ pub async fn decrypt_global_noise_ids(
         let inner = serde_json::to_string(chunk).unwrap_or_else(|_| "[]".into());
         let body = json!({ "globalUids": inner });
         let Ok(enc) = session.encoded_params(&body) else {
-            break;
+            continue;
         };
         let url = format!(
             "{}/api/gid/decrypt?{}&params={enc}",
             session.domains.profile,
             session.common_params()
         );
-        let Ok(raw) = session.get(&url).await else {
-            break;
-        };
-        let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-        out.extend(parse_decrypt_global_noise_ids(&dec));
+        match session.get(&url).await {
+            Ok(raw) => {
+                let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                out.extend(parse_decrypt_global_noise_ids(&dec));
+            }
+            Err(e) => {
+                tracing::warn!("/api/gid/decrypt chunk ({} ids) failed: {e}", chunk.len());
+            }
+        }
     }
     out
+}
+
+/// Fetch `(global_id -> local_uid, local_uid -> display_name)` for a batch of numeric UIDs
+/// via `POST /api/social/friend/getprofiles/v2`. Always useful for resolving the user's own
+/// `globalId` (`own_uid`) and group member display names.
+pub async fn fetch_profiles_and_global_ids(
+    session: &Session,
+    uids: &[String],
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let mut global_to_local = HashMap::new();
+    let mut uid_to_name = HashMap::new();
+    if !session.is_logged_in() || uids.is_empty() {
+        return (global_to_local, uid_to_name);
+    }
+    let clean_uids: Vec<String> = uids
+        .iter()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_digit()))
+        .collect();
+    for chunk in clean_uids.chunks(40) {
+        session.pacer.wait_batch().await;
+        let pversion_map: Vec<String> = chunk.iter().map(|u| format!("{u}_0")).collect();
+        let body = json!({
+            "phonebook_version": 0,
+            "friend_pversion_map": pversion_map,
+            "avatar_size": 120,
+            "language": "vi",
+            "show_online_status": 1,
+            "imei": session.imei,
+        });
+        let Ok(enc) = session.encoded_params(&body) else {
+            continue;
+        };
+        let url = format!(
+            "{}/api/social/friend/getprofiles/v2?{}",
+            session.domains.profile,
+            session.common_params()
+        );
+        let Ok(raw) = session.post_form(&url, format!("params={enc}")).await else {
+            continue;
+        };
+        let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+        if let Some(changed) = dec
+            .get("data")
+            .and_then(|d| d.get("changed_profiles").or(Some(d)))
+            .and_then(Value::as_object)
+        {
+            for (uid, pval) in changed {
+                let clean_uid = uid.split('_').next().unwrap_or(uid).trim().to_string();
+                if clean_uid.is_empty() {
+                    continue;
+                }
+                if let Some(gid) = pval
+                    .get("globalId")
+                    .and_then(|g| {
+                        g.as_str()
+                            .map(|s| s.trim().to_string())
+                            .or_else(|| g.as_i64().map(|n| n.to_string()))
+                            .or_else(|| g.as_u64().map(|n| n.to_string()))
+                    })
+                    .filter(|s| !s.is_empty() && s != "0" && s != "-1")
+                {
+                    global_to_local.insert(gid, clean_uid.clone());
+                }
+                if let Some(name) = pval
+                    .get("displayName")
+                    .or_else(|| pval.get("zaloName"))
+                    .or_else(|| pval.get("username"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    uid_to_name.insert(clean_uid, name.to_string());
+                }
+            }
+        }
+    }
+    (global_to_local, uid_to_name)
 }
 
 pub fn parse_decrypt_global_noise_ids(dec: &Value) -> HashMap<String, String> {
@@ -898,8 +981,17 @@ pub fn sync2_record_to_chat_message(
         .or_else(|| noise_map.get(raw_sender))
         .cloned()
         .unwrap_or_else(|| raw_sender.to_string());
-    let is_self = sender_id == "0" || (!own_uid.is_empty() && sender_id == own_uid);
-    let effective_sender_id = if is_self {
+    // In 1-1 conversations there are only two participants: `thread_id` (peer) and `own_uid` (me).
+    // If `sender_id` does not match the peer's `thread_id`, it is guaranteed to be our own sent message
+    // even if `/api/gid/decrypt` failed to resolve our own global ID.
+    let is_self = sender_id == "0"
+        || (!own_uid.is_empty() && sender_id == own_uid)
+        || (!is_group
+            && !thread_id.is_empty()
+            && !sender_id.is_empty()
+            && sender_id != thread_id
+            && raw_sender != thread_id);
+    let effective_sender_id = if is_self && !own_uid.is_empty() {
         own_uid.to_string()
     } else {
         sender_id.clone()

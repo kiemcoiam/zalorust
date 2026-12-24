@@ -185,6 +185,10 @@ pub enum UiCommand {
         max_conversations: usize,
     },
     CancelPhoneSync,
+    ApplySenderRepair {
+        global_to_local: HashMap<String, String>,
+        uid_to_name: HashMap<String, String>,
+    },
     CheckForUpdates,
     InstallUpdate(UpdateInfo),
     Logout,
@@ -400,6 +404,20 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                 if store.list_threads(1).map(|v| v.is_empty()).unwrap_or(true) {
                     sync_directory(&session, &store, &emit).await;
                 }
+
+                // Auto-repair any previously synced messages carrying unresolved global sender IDs
+                // (e.g. `SN0VA6...`) or misaligned 1-1 `is_self` flags, non-blocking in background.
+                spawn_background_sender_repair(
+                    session.clone(),
+                    store.list_unresolved_global_senders(400).unwrap_or_default(),
+                    store
+                        .list_threads(2000)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|t| (t.id, t.name))
+                        .collect(),
+                    cmd_tx_self.clone(),
+                );
             }
 
             if let Ok(threads) = store.list_threads(300) {
@@ -2059,6 +2077,35 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                 emit(WorkerEvent::StatusBanner(prog.status.clone()));
                                 emit(WorkerEvent::PhoneSyncUpdated(prog));
                             }
+                            UiCommand::ApplySenderRepair {
+                                global_to_local,
+                                uid_to_name,
+                            } => {
+                                let own_uid = session.own_uid();
+                                if let Ok(fixed) = store.repair_synced_senders(
+                                    &own_uid,
+                                    &global_to_local,
+                                    &uid_to_name,
+                                ) {
+                                    if fixed > 0 {
+                                        tracing::info!(
+                                            "Auto-repaired {fixed} synced messages (left/right & sender names)"
+                                        );
+                                        if let Ok(threads) = store.list_threads(300) {
+                                            emit(WorkerEvent::ThreadsLoaded(threads));
+                                        }
+                                        if let Some(ref tid) = active_thread {
+                                            if let Ok(list) = store.get_messages(tid, active_limit) {
+                                                emit(WorkerEvent::MessagesLoaded {
+                                                    thread_id: tid.clone(),
+                                                    messages: list,
+                                                });
+                                            }
+                                        }
+                                        emit_stats(&store, &cache, &emit);
+                                    }
+                                }
+                            }
                             UiCommand::Logout => {
                                 ws_rx = None;
                                 cursor_rx = None;
@@ -2187,7 +2234,23 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                 .handle_ws_event(&ev, &session, &store, &ws_cmd_tx)
                                 .await;
                             if let Some(prog) = prog_opt {
+                                let finished_now = !prog.running && prog.imported_messages > 0;
                                 emit(WorkerEvent::PhoneSyncUpdated(prog));
+                                if finished_now {
+                                    spawn_background_sender_repair(
+                                        session.clone(),
+                                        store
+                                            .list_unresolved_global_senders(400)
+                                            .unwrap_or_default(),
+                                        store
+                                            .list_threads(2000)
+                                            .unwrap_or_default()
+                                            .into_iter()
+                                            .map(|t| (t.id, t.name))
+                                            .collect(),
+                                        cmd_tx_self.clone(),
+                                    );
+                                }
                             }
                             if synced_new > 0 {
                                 if let Ok(threads) = store.list_threads(300) {
@@ -2374,6 +2437,58 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
     });
 
     WorkerHandle { cmd_tx, evt_rx }
+}
+
+fn spawn_background_sender_repair(
+    session: Session,
+    unresolved_globals: Vec<String>,
+    known_names: HashMap<String, String>,
+    cmd_tx: tokio_mpsc::UnboundedSender<UiCommand>,
+) {
+    tokio::spawn(async move {
+        let mut global_to_local = HashMap::new();
+        let mut uid_to_name = known_names;
+
+        let own_uid = session.own_uid();
+        if !own_uid.is_empty() {
+            let (own_g2l, own_names) = zalo_proto::sync_v2::fetch_profiles_and_global_ids(
+                &session,
+                std::slice::from_ref(&own_uid),
+            )
+            .await;
+            global_to_local.extend(own_g2l);
+            uid_to_name.extend(own_names);
+        }
+
+        if !unresolved_globals.is_empty() {
+            let decrypted =
+                zalo_proto::sync_v2::decrypt_global_noise_ids(&session, &unresolved_globals).await;
+            let mut missing_uids: Vec<String> = Vec::new();
+            let mut seen = HashSet::new();
+            for (g, local) in &decrypted {
+                global_to_local.insert(g.clone(), local.clone());
+                if local != &own_uid
+                    && !uid_to_name.contains_key(local)
+                    && local.bytes().all(|b| b.is_ascii_digit())
+                    && seen.insert(local.clone())
+                {
+                    missing_uids.push(local.clone());
+                }
+            }
+            if !missing_uids.is_empty() {
+                let (extra_g2l, extra_names) =
+                    zalo_proto::sync_v2::fetch_profiles_and_global_ids(&session, &missing_uids)
+                        .await;
+                global_to_local.extend(extra_g2l);
+                uid_to_name.extend(extra_names);
+            }
+        }
+
+        let _ = cmd_tx.send(UiCommand::ApplySenderRepair {
+            global_to_local,
+            uid_to_name,
+        });
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

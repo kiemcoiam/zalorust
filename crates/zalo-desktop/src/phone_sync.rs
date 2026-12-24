@@ -21,12 +21,12 @@ use zalo_proto::sync_v2::{
     build_mobile_wakeup_body, build_sync_ack_delete_body, build_sync_v2_ws_request,
     collect_unresolved_global_ids_in_chunk, collect_unresolved_global_ids_in_convs,
     decode_sync2_conversation_chunk, decode_sync2_message_chunk, decompress_sync_payload_bounded,
-    decrypt_global_noise_ids, extract_sync_control_events, normalize_partition_id, random_sync_id,
-    resolve_thread_global_partitions, sync2_record_to_chat_message, Sync2ConversationRecord,
-    Sync2QuerySpec, Sync2RequestType, SyncControlEvent, CMD_SYNC_ACK_DELETE,
-    CMD_SYNC_MOBILE_WAKE_UP, CMD_SYNC_REQUEST, MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES,
-    SYNC2_MAX_QUERIES_PER_REQUEST, SYNC2_MAX_TS_RANGE_END, SYNC_DISPOSE_ERROR,
-    SYNC_DISPOSE_OUTDATED, SYNC_DISPOSE_SUCCESS, SYNC_DISPOSE_USER_CANCEL,
+    decrypt_global_noise_ids, extract_sync_control_events, fetch_profiles_and_global_ids,
+    normalize_partition_id, random_sync_id, resolve_thread_global_partitions,
+    sync2_record_to_chat_message, Sync2ConversationRecord, Sync2QuerySpec, Sync2RequestType,
+    SyncControlEvent, CMD_SYNC_ACK_DELETE, CMD_SYNC_MOBILE_WAKE_UP, CMD_SYNC_REQUEST,
+    MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES, SYNC2_MAX_QUERIES_PER_REQUEST, SYNC2_MAX_TS_RANGE_END,
+    SYNC_DISPOSE_ERROR, SYNC_DISPOSE_OUTDATED, SYNC_DISPOSE_SUCCESS, SYNC_DISPOSE_USER_CANCEL,
 };
 use zalo_proto::sync_v2_crypto::{
     decrypt_message_cipher, decrypt_metadata_cipher_with_sender, split_sync_v2_frames,
@@ -42,8 +42,16 @@ const MAX_SYNC_BLOB_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 const BATCH_STALL_TIMEOUT: Duration = Duration::from_secs(25);
 const DISCOVERY_CONFIRM_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_CONSECUTIVE_STALLS: u8 = 3;
-/// Threads already holding at least this many messages locally resume incrementally (`from = max_ts + 1`).
-const INCREMENTAL_RESUME_MIN_MSGS: usize = 50;
+const DAY_MS: i64 = 86_400_000;
+
+#[derive(Debug, Clone)]
+struct MessageBatchJob {
+    partitions: Vec<String>,
+    from_ts: i64,
+    to_ts: i64,
+    limit: i64,
+    stage_label: &'static str,
+}
 
 #[derive(Debug, Clone)]
 pub struct PhoneSyncProgress {
@@ -58,7 +66,7 @@ pub struct PhoneSyncProgress {
 enum SyncPhase {
     DiscoveringConversations,
     FetchingMessages {
-        remaining_batches: VecDeque<Vec<(String, String)>>,
+        remaining_batches: VecDeque<MessageBatchJob>,
         total_batches: usize,
         completed_batches: usize,
     },
@@ -124,6 +132,8 @@ pub struct PhoneSyncManager {
     ussidx: u64,
     req_seq: u64,
     noise_map: HashMap<String, String>,
+    name_cache: HashMap<String, String>,
+    own_global_resolved: bool,
     active: Option<ActiveSyncRun>,
 }
 
@@ -905,12 +915,54 @@ impl PhoneSyncManager {
         }
 
         let own_uid = session.own_uid();
-        let known_names: HashMap<String, String> = store
+        if !self.own_global_resolved && !own_uid.is_empty() {
+            let (own_g2l, own_names) =
+                fetch_profiles_and_global_ids(session, std::slice::from_ref(&own_uid)).await;
+            self.noise_map.extend(own_g2l);
+            self.name_cache.extend(own_names);
+            self.own_global_resolved = true;
+        }
+
+        let mut known_names: HashMap<String, String> = store
             .list_threads(2000)
             .unwrap_or_default()
             .into_iter()
             .map(|t| (t.id, t.name))
             .collect();
+        known_names.extend(self.name_cache.clone());
+
+        // Fetch display names for any newly resolved numeric group senders not yet cached
+        let mut missing_name_uids: Vec<String> = Vec::new();
+        let mut seen_missing = HashSet::new();
+        for part in &msg_chunk.partitions {
+            for rec in &part.messages {
+                let raw = zalo_proto::sync_v2::strip_conv_prefix(&rec.sender_id);
+                let resolved = self
+                    .noise_map
+                    .get(&rec.sender_id)
+                    .or_else(|| self.noise_map.get(raw))
+                    .map(String::as_str)
+                    .unwrap_or(raw);
+                if resolved != "0"
+                    && resolved != own_uid
+                    && resolved.bytes().all(|b| b.is_ascii_digit())
+                    && !resolved.is_empty()
+                    && !known_names.contains_key(resolved)
+                    && seen_missing.insert(resolved.to_string())
+                {
+                    missing_name_uids.push(resolved.to_string());
+                }
+            }
+        }
+        if !missing_name_uids.is_empty() {
+            let (extra_g2l, extra_names) =
+                fetch_profiles_and_global_ids(session, &missing_name_uids).await;
+            self.noise_map.extend(extra_g2l);
+            for (u, n) in &extra_names {
+                self.name_cache.insert(u.clone(), n.clone());
+            }
+            known_names.extend(extra_names);
+        }
 
         let mut batch_records: Vec<(MessageRecord, bool)> = Vec::new();
         for part in &msg_chunk.partitions {
@@ -989,6 +1041,18 @@ impl PhoneSyncManager {
 
         match run.phase {
             SyncPhase::DiscoveringConversations => {
+                // Pre-resolve own global ID before fetching messages so sent messages
+                // align to the RIGHT side across both 1-1 and group chats!
+                let own_uid = session.own_uid();
+                if !self.own_global_resolved && !own_uid.is_empty() {
+                    let (own_g2l, own_names) =
+                        fetch_profiles_and_global_ids(session, std::slice::from_ref(&own_uid))
+                            .await;
+                    self.noise_map.extend(own_g2l);
+                    self.name_cache.extend(own_names);
+                    self.own_global_resolved = true;
+                }
+
                 // Sort discovered conversations newest-first and preserve the phone's exact
                 // raw global `conv_id` for Sync V2 partitions!
                 // CRITICAL: iPhone rejects local numeric thread IDs with `transfer_error err=999`;
@@ -997,10 +1061,9 @@ impl PhoneSyncManager {
                     .sort_by_key(|a| std::cmp::Reverse(a.last_ts));
 
                 let mut seen_parts = HashSet::new();
-                // Each entry is `(partition_for_phone, local_thread_id)`
-                let mut partitions: Vec<(String, String)> = Vec::new();
+                let mut partitions: Vec<String> = Vec::new();
                 for c in &run.discovered_convs {
-                    let Some((tid, is_grp)) =
+                    let Some((_tid, is_grp)) =
                         normalize_partition_id(&c.conv_id, Some(c.conv_type), &self.noise_map)
                     else {
                         continue;
@@ -1020,7 +1083,7 @@ impl PhoneSyncManager {
                         format!("oneone/{raw_bare}")
                     };
                     if seen_parts.insert(p.clone()) {
-                        partitions.push((p, tid));
+                        partitions.push(p);
                     }
                 }
 
@@ -1034,17 +1097,8 @@ impl PhoneSyncManager {
                             resolve_thread_global_partitions(session, &pairs).await;
                         self.noise_map.extend(extra_map);
                         for p in resolved_parts {
-                            let bare = p
-                                .split_once('/')
-                                .map(|(_, b)| b)
-                                .unwrap_or(&p);
-                            let local_tid = self
-                                .noise_map
-                                .get(bare)
-                                .cloned()
-                                .unwrap_or_else(|| bare.to_string());
                             if seen_parts.insert(p.clone()) {
-                                partitions.push((p, local_tid));
+                                partitions.push(p);
                             }
                         }
                     }
@@ -1055,13 +1109,35 @@ impl PhoneSyncManager {
                 }
 
                 let total_convs = partitions.len();
-                let mut queue: VecDeque<Vec<(String, String)>> = partitions
-                    .chunks(SYNC2_MAX_QUERIES_PER_REQUEST)
-                    .map(|c| c.to_vec())
-                    .collect();
+
+                // Build newest-first time windows so EVERY chat gets recent 90 days FIRST
+                // (never jumping straight from old 2025/May history to today!),
+                // then 3-12 months ago, then older archives.
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let cutoff_90d = (now_ms - 90 * DAY_MS).max(0);
+                let cutoff_365d = (now_ms - 365 * DAY_MS).max(0);
+                let windows: [(&'static str, i64, i64, i64); 3] = [
+                    ("90 ngày gần nhất", cutoff_90d, SYNC2_MAX_TS_RANGE_END, 5_000),
+                    ("3–12 tháng trước", cutoff_365d, cutoff_90d, 20_000),
+                    ("lịch sử cũ hơn 1 năm", 0, cutoff_365d, 100_000),
+                ];
+
+                let mut queue: VecDeque<MessageBatchJob> = VecDeque::new();
+                for (stage_label, from_ts, to_ts, limit) in windows {
+                    for chunk in partitions.chunks(SYNC2_MAX_QUERIES_PER_REQUEST) {
+                        queue.push_back(MessageBatchJob {
+                            partitions: chunk.to_vec(),
+                            from_ts,
+                            to_ts,
+                            limit,
+                            stage_label,
+                        });
+                    }
+                }
                 let total_batches = queue.len();
 
                 if let Some(first_batch) = queue.pop_front() {
+                    let stage_lbl = first_batch.stage_label;
                     if let Err(e) = self.dispatch_message_batch(
                         store,
                         ws_cmd_tx,
@@ -1088,7 +1164,7 @@ impl PhoneSyncManager {
                         discovered_convs: total_convs,
                         imported_messages: run.imported_messages,
                         status: format!(
-                            "📥 Đã tìm thấy {total_convs} hội thoại — đang kéo lô tin nhắn 1/{total_batches}..."
+                            "📥 Đã tìm thấy {total_convs} hội thoại — đang kéo {stage_lbl} (lô 1/{total_batches})..."
                         ),
                     };
                 }
@@ -1108,9 +1184,11 @@ impl PhoneSyncManager {
                 mut remaining_batches,
                 total_batches,
                 completed_batches,
+                ..
             } => {
                 let done_batches = completed_batches + 1;
                 if let Some(next_batch) = remaining_batches.pop_front() {
+                    let stage_lbl = next_batch.stage_label;
                     if let Err(e) = self.dispatch_message_batch(
                         store,
                         ws_cmd_tx,
@@ -1138,7 +1216,7 @@ impl PhoneSyncManager {
                         discovered_convs: run.discovered_conv_count,
                         imported_messages: run.imported_messages,
                         status: format!(
-                            "📥 Đang kéo lô tin nhắn {}/{total_batches} (đã nạp {} tin mới)...",
+                            "📥 Đang kéo {stage_lbl} — lô {}/{total_batches} (đã nạp {} tin mới)...",
                             done_batches + 1,
                             run.imported_messages
                         ),
@@ -1164,8 +1242,8 @@ impl PhoneSyncManager {
         &mut self,
         store: &MessageStore,
         ws_cmd_tx: &Option<tokio_mpsc::UnboundedSender<WsClientCmd>>,
-        batch_partitions: Vec<(String, String)>,
-        remaining_batches: VecDeque<Vec<(String, String)>>,
+        job: MessageBatchJob,
+        remaining_batches: VecDeque<MessageBatchJob>,
         total_batches: usize,
         completed_batches: usize,
         discovered_conv_count: usize,
@@ -1183,23 +1261,15 @@ impl PhoneSyncManager {
         self.ussidx = self.ussidx.wrapping_add(1);
         let req_id = self.next_req_id("s590m");
 
-        // Fast incremental resume: threads already having >= 50 messages locally pull from `max_ts + 1`
-        let local_stats = store.thread_sync_stats().unwrap_or_default();
-        let queries: Vec<Sync2QuerySpec> = batch_partitions
+        let queries: Vec<Sync2QuerySpec> = job
+            .partitions
             .into_iter()
             .take(SYNC2_MAX_QUERIES_PER_REQUEST)
-            .map(|(partition, local_tid)| {
-                let from_ts = local_stats
-                    .get(&local_tid)
-                    .filter(|(cnt, max_ts)| *cnt >= INCREMENTAL_RESUME_MIN_MSGS && *max_ts > 0)
-                    .map(|(_, max_ts)| max_ts.saturating_add(1))
-                    .unwrap_or(0);
-                Sync2QuerySpec {
-                    partition,
-                    from: from_ts,
-                    to: SYNC2_MAX_TS_RANGE_END,
-                    limit: 100_000,
-                }
+            .map(|partition| Sync2QuerySpec {
+                partition,
+                from: job.from_ts,
+                to: job.to_ts,
+                limit: job.limit,
             })
             .collect();
 

@@ -495,6 +495,108 @@ impl MessageStore {
         Ok(out)
     }
 
+    /// Return distinct unresolved base32 global sender IDs (e.g. `SN0VA6...`) stored in `messages`.
+    pub fn list_unresolved_global_senders(&self, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT sender_id
+             FROM messages
+             WHERE length(sender_id) >= 12
+               AND sender_id GLOB '*[A-Za-z]*'
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Repair previously synced messages that still carry unresolved global `sender_id`s or
+    /// mis-aligned `is_self = 0` flags in 1-1 chats, inside a single fast transaction.
+    pub fn repair_synced_senders(
+        &self,
+        own_uid: &str,
+        global_to_local: &HashMap<String, String>,
+        uid_to_name: &HashMap<String, String>,
+    ) -> Result<usize> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<usize> {
+            let mut updated = 0usize;
+
+            // 1. Replace every resolved global sender_id with canonical local_uid, `is_self`, and real name
+            {
+                let mut stmt = self.conn.prepare_cached(
+                    "UPDATE messages
+                     SET sender_id = ?2,
+                         sender_name = CASE WHEN ?3 != '' THEN ?3 ELSE sender_name END,
+                         is_self = CASE WHEN ?4 != 0 THEN 1 ELSE is_self END
+                     WHERE sender_id = ?1",
+                )?;
+                for (global_id, local_uid) in global_to_local {
+                    let is_me = !own_uid.is_empty() && local_uid == own_uid;
+                    let name = if is_me {
+                        "Bạn"
+                    } else {
+                        uid_to_name.get(local_uid).map(String::as_str).unwrap_or("")
+                    };
+                    updated += stmt.execute(params![
+                        global_id,
+                        local_uid,
+                        name,
+                        i64::from(is_me)
+                    ])?;
+                }
+            }
+
+            // 2. Fix any numeric sender_id equal to own_uid still marked is_self = 0
+            if !own_uid.is_empty() {
+                updated += self.conn.execute(
+                    "UPDATE messages
+                     SET is_self = 1, sender_name = 'Bạn'
+                     WHERE sender_id = ?1 AND (is_self = 0 OR sender_name != 'Bạn')",
+                    params![own_uid],
+                )?;
+
+                // 3. In 1-1 chats (is_group = 0), any message whose sender_id != thread_id
+                //    is guaranteed to be our own sent message (fixes left/right alignment 100%).
+                updated += self.conn.execute(
+                    "UPDATE messages
+                     SET is_self = 1, sender_id = ?1, sender_name = 'Bạn'
+                     WHERE is_self = 0
+                       AND sender_id != thread_id
+                       AND thread_id IN (SELECT id FROM threads WHERE is_group = 0)",
+                    params![own_uid],
+                )?;
+            }
+
+            // 4. Fill real display names for numeric group senders that still show raw numeric IDs
+            {
+                let mut stmt_name = self.conn.prepare_cached(
+                    "UPDATE messages
+                     SET sender_name = ?2
+                     WHERE sender_id = ?1
+                       AND is_self = 0
+                       AND (sender_name = ?1 OR length(sender_name) >= 20 AND sender_name GLOB '*[A-Z]*')",
+                )?;
+                for (uid, name) in uid_to_name {
+                    if !name.is_empty() && uid != own_uid {
+                        updated += stmt_name.execute(params![uid, name])?;
+                    }
+                }
+            }
+
+            Ok(updated)
+        })();
+
+        match res {
+            Ok(n) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(n)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
     pub fn attach_media_to_message(
         &self,
         msg_id: &str,
@@ -1106,5 +1208,85 @@ mod tests {
 
         let stats = store.thread_sync_stats().expect("stats");
         assert_eq!(stats.get("t_batch"), Some(&(5, 1_700_000_005_000)));
+    }
+
+    #[test]
+    fn repairs_unresolved_global_senders_and_oneone_self_alignment() {
+        let store = MessageStore::open_in_memory().expect("open");
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "7207".into(),
+                name: "Em".into(),
+                avatar: None,
+                is_group: false,
+                last_preview: String::new(),
+                last_ts_ms: 0,
+                unread_count: 0,
+                meta_version: String::new(),
+                is_pinned: false,
+                is_muted: false,
+            })
+            .expect("thread");
+
+        let my_msg = MessageRecord {
+            msg_id: "m_mine".into(),
+            cli_msg_id: None,
+            thread_id: "7207".into(),
+            sender_id: "SN0VA6JC4IHLCRMG672FCBQ8R6HP01G0".into(),
+            sender_name: "SN0VA6JC4IHLCRMG672FCBQ8R6HP01G0".into(),
+            is_self: false,
+            content: "chào em".into(),
+            msg_type: "webchat".into(),
+            media_hash: None,
+            media_url: None,
+            media_thumb_url: None,
+            thumb_hash: None,
+            media_filename: None,
+            media_size_bytes: None,
+            reactions_json: None,
+            is_recalled: false,
+            ts_ms: 1_700_000_001_000,
+            synced_remote: false,
+        };
+        let peer_msg = MessageRecord {
+            msg_id: "m_peer".into(),
+            cli_msg_id: None,
+            thread_id: "7207".into(),
+            sender_id: "7207".into(),
+            sender_name: "Em".into(),
+            is_self: false,
+            content: "dạ anh".into(),
+            msg_type: "webchat".into(),
+            media_hash: None,
+            media_url: None,
+            media_thumb_url: None,
+            thumb_hash: None,
+            media_filename: None,
+            media_size_bytes: None,
+            reactions_json: None,
+            is_recalled: false,
+            ts_ms: 1_700_000_002_000,
+            synced_remote: false,
+        };
+        store
+            .insert_messages_batch(&[(my_msg, false), (peer_msg, false)])
+            .expect("insert");
+
+        let unresolved = store.list_unresolved_global_senders(50).expect("list");
+        assert_eq!(unresolved, vec!["SN0VA6JC4IHLCRMG672FCBQ8R6HP01G0"]);
+
+        let mut g2l = HashMap::new();
+        g2l.insert("SN0VA6JC4IHLCRMG672FCBQ8R6HP01G0".into(), "9999".into());
+        let fixed = store
+            .repair_synced_senders("9999", &g2l, &HashMap::new())
+            .expect("repair");
+        assert!(fixed >= 1);
+
+        let msgs = store.get_messages("7207", 10).expect("msgs");
+        assert!(msgs[0].is_self);
+        assert_eq!(msgs[0].sender_id, "9999");
+        assert_eq!(msgs[0].sender_name, "Bạn");
+        assert!(!msgs[1].is_self);
+        assert_eq!(msgs[1].sender_id, "7207");
     }
 }
