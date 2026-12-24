@@ -1,0 +1,942 @@
+//! SQLite WAL database with Vietnamese accent-insensitive FTS5 full-text search,
+//! safe Phase 1->2 schema migrations, unread tracking, WS cursor KV, and E2EE media queue.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use anyhow::Result;
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::models::{MediaBlobMeta, MessageRecord, StoreStats, ThreadRecord};
+
+pub struct MessageStore {
+    conn: Connection,
+}
+
+impl MessageStore {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        let store = Self { conn };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self { conn };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS threads (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                avatar TEXT,
+                is_group INTEGER NOT NULL DEFAULT 0,
+                last_preview TEXT NOT NULL DEFAULT '',
+                last_ts_ms INTEGER NOT NULL DEFAULT 0,
+                unread_count INTEGER NOT NULL DEFAULT 0,
+                meta_version TEXT NOT NULL DEFAULT '',
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                is_muted INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                msg_id TEXT PRIMARY KEY,
+                cli_msg_id TEXT,
+                thread_id TEXT NOT NULL,
+                sender_id TEXT NOT NULL,
+                sender_name TEXT NOT NULL,
+                is_self INTEGER NOT NULL DEFAULT 0,
+                content TEXT NOT NULL,
+                content_folded TEXT NOT NULL,
+                msg_type TEXT NOT NULL DEFAULT 'webchat',
+                media_hash TEXT,
+                media_url TEXT,
+                media_thumb_url TEXT,
+                thumb_hash TEXT,
+                media_filename TEXT,
+                media_size_bytes INTEGER,
+                reactions_json TEXT,
+                is_recalled INTEGER NOT NULL DEFAULT 0,
+                ts_ms INTEGER NOT NULL,
+                synced_remote INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_messages_thread_ts
+                ON messages(thread_id, ts_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_unsynced
+                ON messages(synced_remote, ts_ms ASC);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                msg_id UNINDEXED,
+                thread_id UNINDEXED,
+                sender_name,
+                content_folded,
+                tokenize='unicode61'
+            );
+
+            CREATE TABLE IF NOT EXISTS media_blobs (
+                blake3_hash TEXT PRIMARY KEY,
+                orig_filename TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                remote_key TEXT,
+                tier TEXT NOT NULL DEFAULT 'cold',
+                created_ts_ms INTEGER NOT NULL,
+                thumb_hash TEXT,
+                vault_status TEXT NOT NULL DEFAULT 'pending',
+                source_url TEXT,
+                retry_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_kv (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pulled_deltas (
+                delta_key TEXT PRIMARY KEY,
+                pulled_ts_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS import_checkpoints (
+                rel_path TEXT PRIMARY KEY,
+                size_bytes INTEGER NOT NULL,
+                mtime_sec INTEGER NOT NULL,
+                blake3_hash TEXT NOT NULL,
+                imported_ts_ms INTEGER NOT NULL
+            );",
+        )?;
+
+        // Idempotent upgrades for existing Phase 1/2 databases
+        self.ensure_column("threads", "meta_version", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_column("threads", "is_pinned", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("threads", "is_muted", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("messages", "cli_msg_id", "TEXT")?;
+        self.ensure_column("messages", "media_thumb_url", "TEXT")?;
+        self.ensure_column("messages", "thumb_hash", "TEXT")?;
+        self.ensure_column("messages", "media_filename", "TEXT")?;
+        self.ensure_column("messages", "media_size_bytes", "INTEGER")?;
+        self.ensure_column("messages", "reactions_json", "TEXT")?;
+        self.ensure_column("messages", "is_recalled", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("media_blobs", "thumb_hash", "TEXT")?;
+        self.ensure_column("media_blobs", "vault_status", "TEXT NOT NULL DEFAULT 'pending'")?;
+        self.ensure_column("media_blobs", "source_url", "TEXT")?;
+        self.ensure_column("media_blobs", "retry_count", "INTEGER NOT NULL DEFAULT 0")?;
+
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_media_blobs_vault_status
+                ON media_blobs(vault_status, retry_count, created_ts_ms ASC);
+             UPDATE messages
+                SET content = '📊 [Bình chọn nhóm]'
+                WHERE msg_type = 'group.poll' AND content = '[Đa phương tiện]';
+             UPDATE threads
+                SET last_preview = '📊 [Bình chọn nhóm]'
+                WHERE last_preview = '[Đa phương tiện]';",
+        )?;
+        Ok(())
+    }
+
+    fn ensure_column(&self, table: &str, column: &str, definition: &str) -> Result<()> {
+        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == column);
+        if !exists {
+            self.conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn upsert_thread(&self, t: &ThreadRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO threads (id, name, avatar, is_group, last_preview, last_ts_ms, unread_count, meta_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                name = CASE WHEN excluded.name != '' THEN excluded.name ELSE threads.name END,
+                avatar = COALESCE(excluded.avatar, threads.avatar),
+                is_group = CASE WHEN excluded.is_group != 0 THEN 1 ELSE threads.is_group END,
+                last_preview = CASE WHEN excluded.last_ts_ms >= threads.last_ts_ms AND excluded.last_preview != '' THEN excluded.last_preview ELSE threads.last_preview END,
+                last_ts_ms = MAX(threads.last_ts_ms, excluded.last_ts_ms),
+                unread_count = MAX(threads.unread_count, excluded.unread_count),
+                meta_version = CASE WHEN excluded.meta_version != '' THEN excluded.meta_version ELSE threads.meta_version END",
+            params![
+                t.id,
+                t.name,
+                t.avatar,
+                t.is_group as i64,
+                t.last_preview,
+                t.last_ts_ms,
+                t.unread_count,
+                t.meta_version
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_threads(&self, limit: usize) -> Result<Vec<ThreadRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, avatar, is_group, last_preview, last_ts_ms, unread_count, meta_version, is_pinned, is_muted
+             FROM threads
+             ORDER BY is_pinned DESC, last_ts_ms DESC, name COLLATE NOCASE ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(ThreadRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                avatar: r.get(2)?,
+                is_group: r.get::<_, i64>(3)? != 0,
+                last_preview: r.get(4)?,
+                last_ts_ms: r.get(5)?,
+                unread_count: r.get(6)?,
+                meta_version: r.get(7)?,
+                is_pinned: r.get::<_, i64>(8)? != 0,
+                is_muted: r.get::<_, i64>(9)? != 0,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn set_thread_pinned(&self, thread_id: &str, pinned: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET is_pinned = ?2 WHERE id = ?1",
+            params![thread_id, pinned as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_thread_muted(&self, thread_id: &str, muted: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET is_muted = ?2 WHERE id = ?1",
+            params![thread_id, muted as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_thread_muted(&self, thread_id: &str) -> Result<bool> {
+        let muted: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT is_muted FROM threads WHERE id = ?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(muted.unwrap_or(0) != 0)
+    }
+
+    /// Fetch media & link messages belonging to a thread (for Right Info Drawer gallery).
+    pub fn list_thread_media(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT msg_id, cli_msg_id, thread_id, sender_id, sender_name, is_self, content, msg_type,
+                    media_hash, media_url, media_thumb_url, thumb_hash, media_filename, media_size_bytes,
+                    reactions_json, is_recalled, ts_ms, synced_remote
+             FROM messages
+             WHERE thread_id = ?1
+               AND (
+                    media_url IS NOT NULL
+                    OR media_hash IS NOT NULL
+                    OR thumb_hash IS NOT NULL
+                    OR content LIKE '%http://%'
+                    OR content LIKE '%https://%'
+               )
+             ORDER BY ts_ms DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![thread_id, limit as i64], map_message_row)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn get_group_versions(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, meta_version FROM threads WHERE is_group = 1")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = HashMap::new();
+        for pair in rows.flatten() {
+            out.insert(pair.0, pair.1);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_thread_read(&self, thread_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET unread_count = 0 WHERE id = ?1",
+            params![thread_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn total_unread_count(&self) -> Result<i64> {
+        let total: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(unread_count), 0) FROM threads",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(total)
+    }
+
+    /// Insert or ignore a message (backward-compatible helper; defaults to `is_group = false, increment_unread = false`).
+    pub fn insert_message(&self, m: &MessageRecord) -> Result<bool> {
+        self.insert_message_with_options(m, false, false)
+    }
+
+    /// Insert or ignore a message, index Vietnamese-folded text in FTS5,
+    /// and update thread metadata (`is_group`, `last_preview`, `unread_count`).
+    pub fn insert_message_with_options(
+        &self,
+        m: &MessageRecord,
+        is_group: bool,
+        increment_unread: bool,
+    ) -> Result<bool> {
+        let folded = fold_vietnamese(&m.content);
+        let sender_folded = fold_vietnamese(&m.sender_name);
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO messages
+                (msg_id, cli_msg_id, thread_id, sender_id, sender_name, is_self, content, content_folded,
+                 msg_type, media_hash, media_url, media_thumb_url, thumb_hash, media_filename,
+                 media_size_bytes, reactions_json, is_recalled, ts_ms, synced_remote)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            params![
+                m.msg_id,
+                m.cli_msg_id,
+                m.thread_id,
+                m.sender_id,
+                m.sender_name,
+                m.is_self as i64,
+                m.content,
+                folded,
+                m.msg_type,
+                m.media_hash,
+                m.media_url,
+                m.media_thumb_url,
+                m.thumb_hash,
+                m.media_filename,
+                m.media_size_bytes,
+                m.reactions_json,
+                m.is_recalled as i64,
+                m.ts_ms,
+                m.synced_remote as i64
+            ],
+        )?;
+
+        if changed > 0 {
+            self.conn.execute(
+                "INSERT INTO messages_fts (msg_id, thread_id, sender_name, content_folded)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![m.msg_id, m.thread_id, sender_folded, folded],
+            )?;
+            let unread_delta: i64 = if increment_unread && !m.is_self { 1 } else { 0 };
+            let fallback_name = if is_group {
+                format!("Nhóm {}", m.thread_id)
+            } else {
+                m.sender_name.clone()
+            };
+            self.conn.execute(
+                "INSERT INTO threads (id, name, is_group, last_preview, last_ts_ms, unread_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                    is_group = CASE WHEN excluded.is_group != 0 THEN 1 ELSE threads.is_group END,
+                    last_preview = CASE WHEN excluded.last_ts_ms >= threads.last_ts_ms THEN excluded.last_preview ELSE threads.last_preview END,
+                    last_ts_ms = MAX(threads.last_ts_ms, excluded.last_ts_ms),
+                    unread_count = threads.unread_count + ?6",
+                params![
+                    m.thread_id,
+                    fallback_name,
+                    is_group as i64,
+                    m.content,
+                    m.ts_ms,
+                    unread_delta
+                ],
+            )?;
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn attach_media_to_message(
+        &self,
+        msg_id: &str,
+        media_hash: &str,
+        thumb_hash: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages
+             SET media_hash = ?2,
+                 thumb_hash = COALESCE(?3, thumb_hash)
+             WHERE msg_id = ?1",
+            params![msg_id, media_hash, thumb_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn attach_thumb_only(&self, msg_id: &str, thumb_hash: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET thumb_hash = ?2 WHERE msg_id = ?1",
+            params![msg_id, thumb_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_reaction_local(&self, msg_id: &str, reaction_key: &str) -> Result<()> {
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT reactions_json FROM messages WHERE msg_id = ?1",
+                params![msg_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let mut counts: HashMap<String, i64> = existing
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        *counts.entry(reaction_key.to_string()).or_insert(0) += 1;
+        let updated = serde_json::to_string(&counts)?;
+        self.conn.execute(
+            "UPDATE messages SET reactions_json = ?2 WHERE msg_id = ?1",
+            params![msg_id, updated],
+        )?;
+        Ok(())
+    }
+
+    /// Anti-Recall: mark message as recalled without erasing the archived content.
+    pub fn mark_message_recalled(&self, msg_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET is_recalled = 1 WHERE msg_id = ?1 OR cli_msg_id = ?1",
+            params![msg_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_message_local(&self, msg_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM messages WHERE msg_id = ?1", params![msg_id])?;
+        self.conn
+            .execute("DELETE FROM messages_fts WHERE msg_id = ?1", params![msg_id])?;
+        Ok(())
+    }
+
+    pub fn get_messages(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT msg_id, cli_msg_id, thread_id, sender_id, sender_name, is_self, content, msg_type,
+                    media_hash, media_url, media_thumb_url, thumb_hash, media_filename, media_size_bytes,
+                    reactions_json, is_recalled, ts_ms, synced_remote
+             FROM messages
+             WHERE thread_id = ?1
+             ORDER BY ts_ms DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![thread_id, limit as i64], map_message_row)?;
+        let mut list: Vec<MessageRecord> = rows.filter_map(Result::ok).collect();
+        list.reverse();
+        Ok(list)
+    }
+
+    pub fn get_messages_before(
+        &self,
+        thread_id: &str,
+        before_ts_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT msg_id, cli_msg_id, thread_id, sender_id, sender_name, is_self, content, msg_type,
+                    media_hash, media_url, media_thumb_url, thumb_hash, media_filename, media_size_bytes,
+                    reactions_json, is_recalled, ts_ms, synced_remote
+             FROM messages
+             WHERE thread_id = ?1 AND ts_ms < ?2
+             ORDER BY ts_ms DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![thread_id, before_ts_ms, limit as i64],
+            map_message_row,
+        )?;
+        let mut list: Vec<MessageRecord> = rows.filter_map(Result::ok).collect();
+        list.reverse();
+        Ok(list)
+    }
+
+    pub fn oldest_message_in_thread(&self, thread_id: &str) -> Result<Option<(String, i64)>> {
+        self.conn
+            .query_row(
+                "SELECT msg_id, ts_ms FROM messages WHERE thread_id = ?1 ORDER BY ts_ms ASC LIMIT 1",
+                params![thread_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Messages with a remote `media_url` or `media_thumb_url` not yet downloaded into `LruMediaCache`.
+    pub fn pending_media_downloads(&self, limit: usize) -> Result<Vec<MessageRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT msg_id, cli_msg_id, thread_id, sender_id, sender_name, is_self, content, msg_type,
+                    media_hash, media_url, media_thumb_url, thumb_hash, media_filename, media_size_bytes,
+                    reactions_json, is_recalled, ts_ms, synced_remote
+             FROM messages
+             WHERE (media_url IS NOT NULL AND media_url != '' AND media_hash IS NULL)
+                OR (media_thumb_url IS NOT NULL AND media_thumb_url != '' AND thumb_hash IS NULL)
+             ORDER BY ts_ms DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], map_message_row)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Accent-insensitive Vietnamese FTS5 search across all saved conversations.
+    pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageRecord>> {
+        let folded = fold_vietnamese(query);
+        let tokens: Vec<String> = folded
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("\"{}\"*", t.replace('"', "")))
+            .collect();
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let match_expr = tokens.join(" AND ");
+        let mut stmt = self.conn.prepare(
+            "SELECT m.msg_id, m.cli_msg_id, m.thread_id, m.sender_id, m.sender_name, m.is_self, m.content,
+                    m.msg_type, m.media_hash, m.media_url, m.media_thumb_url, m.thumb_hash, m.media_filename,
+                    m.media_size_bytes, m.reactions_json, m.is_recalled, m.ts_ms, m.synced_remote
+             FROM messages_fts f
+             JOIN messages m ON m.msg_id = f.msg_id
+             WHERE messages_fts MATCH ?1
+             ORDER BY m.ts_ms DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![match_expr, limit as i64], map_message_row)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn pending_sync_messages(&self, limit: usize) -> Result<Vec<MessageRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT msg_id, cli_msg_id, thread_id, sender_id, sender_name, is_self, content, msg_type,
+                    media_hash, media_url, media_thumb_url, thumb_hash, media_filename, media_size_bytes,
+                    reactions_json, is_recalled, ts_ms, synced_remote
+             FROM messages
+             WHERE synced_remote = 0
+             ORDER BY ts_ms ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], map_message_row)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn mark_messages_synced(&self, msg_ids: &[String]) -> Result<usize> {
+        let mut count = 0usize;
+        for id in msg_ids {
+            count += self.conn.execute(
+                "UPDATE messages SET synced_remote = 1 WHERE msg_id = ?1",
+                params![id],
+            )?;
+        }
+        Ok(count)
+    }
+
+    pub fn record_media_blob(&self, blob: &MediaBlobMeta) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO media_blobs
+                (blake3_hash, orig_filename, mime_type, size_bytes, remote_key, tier,
+                 created_ts_ms, thumb_hash, vault_status, source_url, retry_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(blake3_hash) DO UPDATE SET
+                remote_key = COALESCE(excluded.remote_key, media_blobs.remote_key),
+                thumb_hash = COALESCE(excluded.thumb_hash, media_blobs.thumb_hash),
+                vault_status = CASE WHEN media_blobs.vault_status = 'uploaded' THEN 'uploaded' ELSE excluded.vault_status END",
+            params![
+                blob.blake3_hash,
+                blob.orig_filename,
+                blob.mime_type,
+                blob.size_bytes,
+                blob.remote_key,
+                blob.tier,
+                blob.created_ts_ms,
+                blob.thumb_hash,
+                blob.vault_status,
+                blob.source_url,
+                blob.retry_count
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_media_blob(&self, blake3_hash: &str) -> Result<bool> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM media_blobs WHERE blake3_hash = ?1)",
+            params![blake3_hash],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    pub fn get_media_blob(&self, blake3_hash: &str) -> Result<Option<MediaBlobMeta>> {
+        self.conn
+            .query_row(
+                "SELECT blake3_hash, orig_filename, mime_type, size_bytes, remote_key, tier,
+                        created_ts_ms, thumb_hash, vault_status, source_url, retry_count
+                 FROM media_blobs WHERE blake3_hash = ?1",
+                params![blake3_hash],
+                map_media_blob_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn pending_vault_media(&self, limit: usize) -> Result<Vec<MediaBlobMeta>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT blake3_hash, orig_filename, mime_type, size_bytes, remote_key, tier,
+                    created_ts_ms, thumb_hash, vault_status, source_url, retry_count
+             FROM media_blobs
+             WHERE vault_status = 'pending' AND retry_count < 5
+             ORDER BY created_ts_ms ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], map_media_blob_row)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn mark_media_vault_uploaded(&self, blake3_hash: &str, remote_key: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE media_blobs
+             SET vault_status = 'uploaded', remote_key = ?2
+             WHERE blake3_hash = ?1",
+            params![blake3_hash, remote_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_media_vault_failed(&self, blake3_hash: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE media_blobs
+             SET retry_count = retry_count + 1,
+                 vault_status = CASE WHEN retry_count + 1 >= 5 THEN 'failed' ELSE 'pending' END
+             WHERE blake3_hash = ?1",
+            params![blake3_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT v FROM sync_kv WHERE k = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO sync_kv (k, v) VALUES (?1, ?2)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_pulled_delta(&self, delta_key: &str) -> Result<bool> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pulled_deltas WHERE delta_key = ?1)",
+            params![delta_key],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    pub fn mark_pulled_delta(&self, delta_key: &str, ts_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO pulled_deltas (delta_key, pulled_ts_ms) VALUES (?1, ?2)",
+            params![delta_key, ts_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_import_checkpoint_current(
+        &self,
+        rel_path: &str,
+        size_bytes: i64,
+        mtime_sec: i64,
+    ) -> Result<bool> {
+        let matched: i64 = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM import_checkpoints
+                WHERE rel_path = ?1 AND size_bytes = ?2 AND mtime_sec = ?3
+            )",
+            params![rel_path, size_bytes, mtime_sec],
+            |r| r.get(0),
+        )?;
+        Ok(matched != 0)
+    }
+
+    pub fn save_import_checkpoint(
+        &self,
+        rel_path: &str,
+        size_bytes: i64,
+        mtime_sec: i64,
+        blake3_hash: &str,
+        imported_ts_ms: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO import_checkpoints
+                (rel_path, size_bytes, mtime_sec, blake3_hash, imported_ts_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![rel_path, size_bytes, mtime_sec, blake3_hash, imported_ts_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_import_checkpoints(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM import_checkpoints", [])?;
+        Ok(())
+    }
+
+    pub fn stats(&self) -> Result<StoreStats> {
+        let total_threads: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))?;
+        let total_messages: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        let unsynced_messages: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE synced_remote = 0",
+            [],
+            |r| r.get(0),
+        )?;
+        let total_media_blobs: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM media_blobs", [], |r| r.get(0))?;
+        let total_media_bytes: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM media_blobs",
+            [],
+            |r| r.get(0),
+        )?;
+        let pending_vault_media: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM media_blobs WHERE vault_status = 'pending'",
+            [],
+            |r| r.get(0),
+        )?;
+        let total_unread = self.total_unread_count()?;
+        Ok(StoreStats {
+            total_threads,
+            total_messages,
+            unsynced_messages,
+            total_media_blobs,
+            total_media_bytes,
+            pending_vault_media,
+            total_unread,
+        })
+    }
+}
+
+fn map_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
+    Ok(MessageRecord {
+        msg_id: r.get(0)?,
+        cli_msg_id: r.get(1)?,
+        thread_id: r.get(2)?,
+        sender_id: r.get(3)?,
+        sender_name: r.get(4)?,
+        is_self: r.get::<_, i64>(5)? != 0,
+        content: r.get(6)?,
+        msg_type: r.get(7)?,
+        media_hash: r.get(8)?,
+        media_url: r.get(9)?,
+        media_thumb_url: r.get(10)?,
+        thumb_hash: r.get(11)?,
+        media_filename: r.get(12)?,
+        media_size_bytes: r.get(13)?,
+        reactions_json: r.get(14)?,
+        is_recalled: r.get::<_, i64>(15)? != 0,
+        ts_ms: r.get(16)?,
+        synced_remote: r.get::<_, i64>(17)? != 0,
+    })
+}
+
+fn map_media_blob_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MediaBlobMeta> {
+    Ok(MediaBlobMeta {
+        blake3_hash: r.get(0)?,
+        orig_filename: r.get(1)?,
+        mime_type: r.get(2)?,
+        size_bytes: r.get(3)?,
+        remote_key: r.get(4)?,
+        tier: r.get(5)?,
+        created_ts_ms: r.get(6)?,
+        thumb_hash: r.get(7)?,
+        vault_status: r.get(8)?,
+        source_url: r.get(9)?,
+        retry_count: r.get(10)?,
+    })
+}
+
+/// Fold Vietnamese diacritics & `đ`/`Đ` into lowercase ASCII for fast FTS5 search.
+pub fn fold_vietnamese(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let mapped = match ch {
+            'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ'
+            | 'ặ' | 'ẳ' | 'ẵ' | 'À' | 'Á' | 'Ạ' | 'Ả' | 'Ã' | 'Â' | 'Ầ' | 'Ấ' | 'Ậ' | 'Ẩ'
+            | 'Ẫ' | 'Ă' | 'Ằ' | 'Ắ' | 'Ặ' | 'Ẳ' | 'Ẵ' => 'a',
+            'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' | 'È' | 'É' | 'Ẹ'
+            | 'Ẻ' | 'Ẽ' | 'Ê' | 'Ề' | 'Ế' | 'Ệ' | 'Ể' | 'Ễ' => 'e',
+            'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' | 'Ì' | 'Í' | 'Ị' | 'Ỉ' | 'Ĩ' => 'i',
+            'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ' | 'ờ' | 'ớ'
+            | 'ợ' | 'ở' | 'ỡ' | 'Ò' | 'Ó' | 'Ọ' | 'Ỏ' | 'Õ' | 'Ô' | 'Ồ' | 'Ố' | 'Ộ' | 'Ổ'
+            | 'Ỗ' | 'Ơ' | 'Ờ' | 'Ớ' | 'Ợ' | 'Ở' | 'Ỡ' => 'o',
+            'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' | 'Ù' | 'Ú' | 'Ụ'
+            | 'Ủ' | 'Ũ' | 'Ư' | 'Ừ' | 'Ứ' | 'Ự' | 'Ử' | 'Ữ' => 'u',
+            'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' | 'Ỳ' | 'Ý' | 'Ỵ' | 'Ỷ' | 'Ỹ' => 'y',
+            'đ' | 'Đ' => 'd',
+            other => {
+                for lc in other.to_lowercase() {
+                    out.push(lc);
+                }
+                continue;
+            }
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vietnamese_fts5_search_works_without_accents() {
+        let store = MessageStore::open_in_memory().expect("open");
+        let msg = MessageRecord {
+            msg_id: "m1".into(),
+            cli_msg_id: None,
+            thread_id: "t1".into(),
+            sender_id: "u1".into(),
+            sender_name: "Nguyễn Văn Đạt".into(),
+            is_self: false,
+            content: "Đồng bộ tin nhắn Zalo không bị mất ảnh".into(),
+            msg_type: "webchat".into(),
+            media_hash: None,
+            media_url: None,
+            media_thumb_url: None,
+            thumb_hash: None,
+            media_filename: None,
+            media_size_bytes: None,
+            reactions_json: None,
+            is_recalled: false,
+            ts_ms: 1_700_000_000_000,
+            synced_remote: false,
+        };
+        assert!(store.insert_message(&msg).expect("insert"));
+
+        let hits = store
+            .search_messages("dong bo tin nhan mat anh", 10)
+            .expect("search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].msg_id, "m1");
+    }
+
+    #[test]
+    fn unread_counts_group_flags_and_sync_kv_work() {
+        let store = MessageStore::open_in_memory().expect("open");
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "g1".into(),
+                name: "Nhóm Dev".into(),
+                avatar: None,
+                is_group: true,
+                last_preview: String::new(),
+                last_ts_ms: 0,
+                unread_count: 0,
+                meta_version: "42".into(),
+                is_pinned: false,
+                is_muted: false,
+            })
+            .expect("upsert");
+
+        let m = MessageRecord {
+            msg_id: "gm1".into(),
+            cli_msg_id: Some("c1".into()),
+            thread_id: "g1".into(),
+            sender_id: "u2".into(),
+            sender_name: "Minh".into(),
+            is_self: false,
+            content: "Ảnh mới".into(),
+            msg_type: "chat.photo".into(),
+            media_hash: None,
+            media_url: Some("https://f1.zdn.vn/a.jpg".into()),
+            media_thumb_url: Some("https://f1.zdn.vn/a_t.jpg".into()),
+            thumb_hash: None,
+            media_filename: None,
+            media_size_bytes: None,
+            reactions_json: None,
+            is_recalled: false,
+            ts_ms: 1_700_000_005_000,
+            synced_remote: false,
+        };
+        assert!(store
+            .insert_message_with_options(&m, true, true)
+            .expect("insert"));
+        assert_eq!(store.total_unread_count().expect("unread"), 1);
+
+        let threads = store.list_threads(10).expect("threads");
+        assert_eq!(threads[0].name, "Nhóm Dev");
+        assert!(threads[0].is_group);
+        assert_eq!(threads[0].unread_count, 1);
+
+        store.mark_thread_read("g1").expect("mark read");
+        assert_eq!(store.total_unread_count().expect("unread"), 0);
+
+        let versions = store.get_group_versions().expect("vers");
+        assert_eq!(versions.get("g1").map(String::as_str), Some("42"));
+
+        store.set_kv("ws_cursors", r#"{"510:0":123}"#).expect("kv");
+        assert_eq!(
+            store.get_kv("ws_cursors").expect("get kv").as_deref(),
+            Some(r#"{"510:0":123}"#)
+        );
+
+        // Pin & Mute + Thread Media gallery
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "u9".into(),
+                name: "Người B".into(),
+                avatar: None,
+                is_group: false,
+                last_preview: String::new(),
+                last_ts_ms: 9_999_999_999_999,
+                unread_count: 0,
+                meta_version: String::new(),
+                is_pinned: false,
+                is_muted: false,
+            })
+            .expect("upsert u9");
+        store.set_thread_pinned("g1", true).expect("pin");
+        store.set_thread_muted("g1", true).expect("mute");
+        assert!(store.is_thread_muted("g1").expect("is muted"));
+        let ordered = store.list_threads(10).expect("ordered");
+        assert_eq!(ordered[0].id, "g1");
+        assert!(ordered[0].is_pinned);
+        assert!(ordered[0].is_muted);
+        let media = store.list_thread_media("g1", 20).expect("media");
+        assert_eq!(media.len(), 1);
+    }
+}

@@ -1,0 +1,3024 @@
+//! Async background worker bridging the `egui` UI thread with Tokio
+//! (`zalo-proto`, `zalo-store`, `zalo-sync`, `secure_store`, `config`).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc as std_mpsc, Arc};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{broadcast, mpsc as tokio_mpsc, Semaphore};
+use zalo_proto::{
+    chat, group, history, media, qr, session as zalo_session, socket, FileDoneEvent, LinkStatus,
+    PollInfo, QuoteRef, Session, SessionStatus, StickerInfo, WsClientCmd, WsCursorMap,
+};
+use zalo_store::{
+    decode_rgba, generate_webp_thumbnail, CacheStats, LruMediaCache, MediaBlobMeta, MessageRecord,
+    MessageStore, StoreStats, ThreadRecord,
+};
+use zalo_sync::{
+    run_loopback_pkce_flow, AnyBlobStore, GoogleDriveBlobStore, LocalDirBlobStore, OAuthProvider,
+    OneDriveBlobStore, S3CompatibleStore, SyncEngine, VaultKey,
+};
+
+use crate::config::{AppConfig, StorageBackend};
+use crate::emoji;
+use crate::phone_sync::{PhoneSyncManager, PhoneSyncProgress};
+use crate::secure_store;
+use crate::updater::{self, UpdateInfo};
+
+const KV_WS_CURSORS: &str = "ws_cursors_v1";
+const MAX_CONCURRENT_DOWNLOADS: usize = 3;
+/// Generous cap for explicit user-initiated Open/Save clicks (videos / large documents).
+const EXPLICIT_DOWNLOAD_MAX_BYTES: usize = 250 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub enum UiCommand {
+    RequestQr,
+    ReLoginQr,
+    CheckSession,
+    RefreshDirectory,
+    SelectThread(String),
+    MarkThreadRead(String),
+    SetThreadPinned {
+        thread_id: String,
+        pinned: bool,
+    },
+    SetThreadMuted {
+        thread_id: String,
+        muted: bool,
+    },
+    LoadThreadMedia(String),
+    LoadOlderHistory {
+        thread_id: String,
+        is_group: bool,
+        current_limit: usize,
+    },
+    RequestEmojiPng(String),
+    SearchStickers(String),
+    SendSticker {
+        thread_id: String,
+        is_group: bool,
+        sticker: StickerInfo,
+        thumb_hash: Option<String>,
+    },
+    LoadPollDetail(i64),
+    VotePoll {
+        poll_id: i64,
+        option_ids: Vec<i64>,
+    },
+    CreatePoll {
+        group_id: String,
+        question: String,
+        options: Vec<String>,
+        allow_multi: bool,
+    },
+    SearchMessages(String),
+    SendMessage {
+        local_id: String,
+        thread_id: String,
+        is_group: bool,
+        text: String,
+    },
+    SendTyping {
+        thread_id: String,
+        is_group: bool,
+    },
+    SendReplyMessage {
+        local_id: String,
+        thread_id: String,
+        is_group: bool,
+        text: String,
+        quote: QuoteRef,
+    },
+    SendReaction {
+        thread_id: String,
+        is_group: bool,
+        msg_id: String,
+        cli_msg_id: Option<String>,
+        reaction_key: String,
+    },
+    UndoMessage {
+        thread_id: String,
+        is_group: bool,
+        msg_id: String,
+        cli_msg_id: Option<String>,
+    },
+    DeleteMessageForMe {
+        thread_id: String,
+        is_group: bool,
+        msg: Box<MessageRecord>,
+    },
+    PinMessage {
+        thread_id: String,
+        is_group: bool,
+        msg: Box<MessageRecord>,
+    },
+    EditMessage {
+        thread_id: String,
+        is_group: bool,
+        old_msg_id: String,
+        old_cli_msg_id: Option<String>,
+        new_text: String,
+    },
+    CopyImageToClipboard {
+        media_hash: Option<String>,
+        fallback_url: Option<String>,
+    },
+    ForwardMessage {
+        target_thread_id: String,
+        target_is_group: bool,
+        msg: Box<MessageRecord>,
+    },
+    SendImage {
+        thread_id: String,
+        is_group: bool,
+        bytes: Vec<u8>,
+        filename: String,
+        width: u32,
+        height: u32,
+    },
+    SendFile {
+        thread_id: String,
+        is_group: bool,
+        path: PathBuf,
+    },
+    RequestThumbnail(String),
+    RequestAvatar {
+        id: String,
+        url: String,
+    },
+    RequestFullImage {
+        media_hash: Option<String>,
+        fallback_url: Option<String>,
+    },
+    SaveAttachmentToPath {
+        media_hash: Option<String>,
+        fallback_url: Option<String>,
+        dest_path: PathBuf,
+    },
+    OpenAttachment {
+        media_hash: Option<String>,
+        fallback_url: Option<String>,
+        filename: String,
+    },
+    UnlockVault(String),
+    LockVault,
+    SyncNow,
+    SaveConfig(Box<AppConfig>),
+    ConnectCloudOAuth {
+        provider: OAuthProvider,
+        client_id: String,
+        client_secret: String,
+        root_folder: String,
+    },
+    ApplyCloudOAuthResult {
+        provider: OAuthProvider,
+        client_id: String,
+        client_secret: String,
+        root_folder: String,
+        refresh_token: String,
+        account_label: String,
+    },
+    DisconnectCloudOAuth(OAuthProvider),
+    TestCloudStorage,
+    StartPhoneSync {
+        max_conversations: usize,
+    },
+    CancelPhoneSync,
+    CheckForUpdates,
+    InstallUpdate(UpdateInfo),
+    Logout,
+}
+
+#[derive(Debug, Clone)]
+pub struct StickerPreview {
+    pub info: StickerInfo,
+    pub thumb_hash: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum WorkerEvent {
+    ConfigLoaded(Box<AppConfig>),
+    StatusBanner(String),
+    Error(String),
+    QrReady {
+        width: usize,
+        modules: Vec<bool>,
+        status_text: String,
+    },
+    LoggedIn {
+        display_name: String,
+        uid: String,
+    },
+    LoggedOut,
+    WsStatus(LinkStatus),
+    ThreadsLoaded(Vec<ThreadRecord>),
+    MessagesLoaded {
+        thread_id: String,
+        messages: Vec<MessageRecord>,
+    },
+    ThreadMediaLoaded {
+        thread_id: String,
+        items: Vec<MessageRecord>,
+    },
+    MessageSendAck {
+        local_id: String,
+        success: bool,
+    },
+    SearchResults(Vec<MessageRecord>),
+    StatsUpdated {
+        store: StoreStats,
+        cache: CacheStats,
+    },
+    VaultStateChanged {
+        unlocked: bool,
+    },
+    ThumbnailDecoded {
+        thumb_hash: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    AvatarDecoded {
+        id: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    FullImageDecoded {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    EmojiPngDecoded {
+        codepoint: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    StickersFound(Vec<StickerPreview>),
+    PollLoaded(PollInfo),
+    PinnedBanner {
+        thread_id: String,
+        sender: String,
+        preview: String,
+    },
+    IncomingNotification {
+        title: String,
+        body: String,
+        thread_id: String,
+        total_unread: i64,
+    },
+    AutoSyncCompleted {
+        pushed: usize,
+        pulled: usize,
+        media_archived: usize,
+        ts_ms: i64,
+    },
+    UpdateCheckResult(Result<Option<UpdateInfo>, String>),
+    UpdateReadyToRestart(String),
+    CloudStorageStatus(String),
+    PhoneSyncUpdated(PhoneSyncProgress),
+    TypingUpdated {
+        thread_id: String,
+        sender_name: String,
+        is_typing: bool,
+    },
+}
+
+struct DownloadedMediaJob {
+    msg_id: String,
+    thread_id: String,
+    media_url: String,
+    thumb_only: bool,
+    filename: String,
+    raw_bytes: Option<Vec<u8>>,
+    thumb_webp: Option<Vec<u8>>,
+}
+
+pub struct WorkerHandle {
+    pub cmd_tx: tokio_mpsc::UnboundedSender<UiCommand>,
+    pub evt_rx: std_mpsc::Receiver<WorkerEvent>,
+}
+
+pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHandle {
+    let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<UiCommand>();
+    let cmd_tx_self = cmd_tx.clone();
+    let (evt_tx, evt_rx) = std_mpsc::channel::<WorkerEvent>();
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async move {
+            let emit = |ev: WorkerEvent| {
+                let _ = evt_tx.send(ev);
+                repaint_ctx.request_repaint();
+            };
+
+            let mut config = AppConfig::load_from_dir(&data_dir);
+            emit(WorkerEvent::ConfigLoaded(Box::new(config.clone())));
+
+            let store = match MessageStore::open(&data_dir.join("messages.db")) {
+                Ok(s) => s,
+                Err(e) => {
+                    emit(WorkerEvent::Error(format!("Không mở được SQLite: {e}")));
+                    return;
+                }
+            };
+            let mut cache =
+                match LruMediaCache::new(data_dir.join("media_cache"), config.max_cache_bytes()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        emit(WorkerEvent::Error(format!("Không tạo được cache: {e}")));
+                        return;
+                    }
+                };
+
+            let mut session = Session::new().expect("init session");
+            let emoji_http = reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap_or_default();
+            let mut ws_rx: Option<tokio_mpsc::UnboundedReceiver<zalo_proto::WsEvent>> = None;
+            let mut cursor_rx: Option<tokio_mpsc::UnboundedReceiver<zalo_proto::CursorUpdate>> =
+                None;
+            let mut file_done_tx: Option<broadcast::Sender<FileDoneEvent>> = None;
+            let mut ws_cmd_tx: Option<tokio_mpsc::UnboundedSender<WsClientCmd>> = None;
+            let mut ws_cursors: WsCursorMap = store
+                .get_kv(KV_WS_CURSORS)
+                .ok()
+                .flatten()
+                .map(|s| history::deserialize_cursors(&s))
+                .unwrap_or_default();
+
+            let mut active_thread: Option<String> = None;
+            let mut active_limit: usize = 200;
+            let mut vault_key: Option<VaultKey> = None;
+            let mut phone_sync = PhoneSyncManager::default();
+
+            let (dl_done_tx, mut dl_done_rx) = tokio_mpsc::unbounded_channel::<DownloadedMediaJob>();
+            let dl_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS));
+            let mut in_flight_downloads: HashSet<String> = HashSet::new();
+
+            if secure_store::load_session_secure(&mut session, &data_dir).unwrap_or(false)
+                && session.is_logged_in()
+            {
+                let info = session.login.clone().unwrap_or_default();
+                emit(WorkerEvent::LoggedIn {
+                    display_name: if info.display_name.is_empty() {
+                        info.uin.clone()
+                    } else {
+                        info.display_name.clone()
+                    },
+                    uid: info.uin.clone(),
+                });
+                let (rx, crx, fd_tx, wcmd_tx) = start_ws_session(
+                    session.clone(),
+                    ws_cursors.clone(),
+                    evt_tx.clone(),
+                    repaint_ctx.clone(),
+                );
+                ws_rx = Some(rx);
+                cursor_rx = Some(crx);
+                file_done_tx = Some(fd_tx);
+                ws_cmd_tx = Some(wcmd_tx);
+
+                // Background lightweight session probe so a session already kicked by Zalo Web
+                // is surfaced immediately on launch without blocking cached message reading.
+                let probe_sess = session.clone();
+                let probe_tx = evt_tx.clone();
+                let probe_ctx = repaint_ctx.clone();
+                tokio::spawn(async move {
+                    if probe_sess.check_session_status().await == SessionStatus::Expired {
+                        let _ = probe_tx.send(WorkerEvent::WsStatus(LinkStatus::AuthRejected {
+                            code: 600,
+                        }));
+                        probe_ctx.request_repaint();
+                    }
+                });
+
+                // If local thread directory is empty (e.g. first restore or fresh login), sync immediately
+                if store.list_threads(1).map(|v| v.is_empty()).unwrap_or(true) {
+                    sync_directory(&session, &store, &emit).await;
+                }
+            }
+
+            if let Ok(threads) = store.list_threads(300) {
+                emit(WorkerEvent::ThreadsLoaded(threads));
+            }
+            emit_stats(&store, &cache, &emit);
+
+            // Kick off any pending media downloads saved from previous session
+            if session.is_logged_in() && config.cache.auto_download_images {
+                if let Ok(pending_dl) = store.pending_media_downloads(60) {
+                    for m in pending_dl {
+                        maybe_schedule_download(
+                            &session,
+                            &config,
+                            &m,
+                            &mut in_flight_downloads,
+                            &dl_sem,
+                            &dl_done_tx,
+                        );
+                    }
+                }
+            }
+
+            let mut archive_ticker = tokio::time::interval(Duration::from_secs(10));
+            archive_ticker.tick().await;
+            let mut last_auto_sync = Instant::now();
+            let mut last_update_check = Instant::now();
+            let mut last_typing_sent_map: HashMap<String, Instant> = HashMap::new();
+            let mut auto_update_triggered_version: Option<String> = None;
+
+            // Non-blocking startup update check when configured
+            if config.desktop.auto_check_updates
+                && !config.desktop.update_manifest_url.trim().is_empty()
+            {
+                let url = config.desktop.update_manifest_url.clone();
+                let auto_install = config.desktop.auto_install_updates;
+                let tx_clone = evt_tx.clone();
+                let cmd_clone = cmd_tx_self.clone();
+                let ctx_clone = repaint_ctx.clone();
+                tokio::spawn(async move {
+                    let res = updater::check_for_update(&url)
+                        .await
+                        .map_err(|e| e.to_string());
+                    if let Ok(Some(ref info)) = res {
+                        if auto_install {
+                            let _ = cmd_clone.send(UiCommand::InstallUpdate(info.clone()));
+                        }
+                    }
+                    let _ = tx_clone.send(WorkerEvent::UpdateCheckResult(res));
+                    ctx_clone.request_repaint();
+                });
+            }
+
+            loop {
+                tokio::select! {
+                    Some(cmd) = cmd_rx.recv() => {
+                        match cmd {
+                            UiCommand::ReLoginQr => {
+                                ws_rx = None;
+                                cursor_rx = None;
+                                file_done_tx = None;
+                                ws_cmd_tx = None;
+                                secure_store::delete_session_secure(&data_dir);
+                                session = Session::new().expect("reset session");
+                                emit(WorkerEvent::LoggedOut);
+                                emit(WorkerEvent::StatusBanner(
+                                    "Đang tạo mã QR mới để đăng nhập lại (lịch sử tin nhắn vẫn giữ nguyên)...".into(),
+                                ));
+                                let _ = cmd_tx_self.send(UiCommand::RequestQr);
+                            }
+                            UiCommand::CheckSession => {
+                                emit(WorkerEvent::StatusBanner(
+                                    "Đang kiểm tra trạng thái phiên Zalo...".into(),
+                                ));
+                                match session.check_session_status().await {
+                                    SessionStatus::Valid => {
+                                        if ws_rx.is_none() && session.is_logged_in() {
+                                            let (rx, crx, fd_tx, wcmd_tx) = start_ws_session(
+                                                session.clone(),
+                                                ws_cursors.clone(),
+                                                evt_tx.clone(),
+                                                repaint_ctx.clone(),
+                                            );
+                                            ws_rx = Some(rx);
+                                            cursor_rx = Some(crx);
+                                            file_done_tx = Some(fd_tx);
+                                            ws_cmd_tx = Some(wcmd_tx);
+                                        }
+                                        emit(WorkerEvent::StatusBanner(
+                                            "Phiên Zalo vẫn hợp lệ — đang kết nối lại WebSocket.".into(),
+                                        ));
+                                    }
+                                    SessionStatus::Expired => {
+                                        ws_rx = None;
+                                        cursor_rx = None;
+                                        file_done_tx = None;
+                                        ws_cmd_tx = None;
+                                        emit(WorkerEvent::WsStatus(LinkStatus::AuthRejected {
+                                            code: 600,
+                                        }));
+                                    }
+                                    SessionStatus::Unreachable => {
+                                        emit(WorkerEvent::Error(
+                                            "Không kết nối được tới máy chủ Zalo (kiểm tra mạng Internet).".into(),
+                                        ));
+                                    }
+                                }
+                            }
+                            UiCommand::RequestQr => {
+                                emit(WorkerEvent::StatusBanner("Đang lấy mã QR từ máy chủ Zalo...".into()));
+                                match qr::request_qr(&session, "vi").await {
+                                    Ok(ticket) => {
+                                        if let Ok((width, modules)) = ticket.to_matrix() {
+                                            emit(WorkerEvent::QrReady {
+                                                width,
+                                                modules,
+                                                status_text: "Quét mã QR bằng Zalo trên điện thoại...".into(),
+                                            });
+                                        }
+                                        match qr::wait_for_scan(&session, &ticket).await {
+                                            Ok(scanned_name) => {
+                                                let msg = match scanned_name {
+                                                    Some(n) => format!("Đã quét ({n})! Bấm 'Đăng nhập' trên điện thoại..."),
+                                                    None => "Đã quét mã QR! Bấm 'Đăng nhập' trên điện thoại...".into(),
+                                                };
+                                                emit(WorkerEvent::StatusBanner(msg));
+                                                match qr::confirm_and_bootstrap(&mut session, &ticket).await {
+                                                    Ok(()) => {
+                                                        if let Err(e) = secure_store::save_session_secure(&session, &data_dir) {
+                                                            emit(WorkerEvent::Error(format!("Cảnh báo lưu DPAPI session: {e}")));
+                                                        }
+                                                        let info = session.login.clone().unwrap_or_default();
+                                                        emit(WorkerEvent::LoggedIn {
+                                                            display_name: if info.display_name.is_empty() {
+                                                                info.uin.clone()
+                                                            } else {
+                                                                info.display_name.clone()
+                                                            },
+                                                            uid: info.uin.clone(),
+                                                        });
+                                                        let (rx, crx, fd_tx, wcmd_tx) = start_ws_session(
+                                                            session.clone(),
+                                                            ws_cursors.clone(),
+                                                            evt_tx.clone(),
+                                                            repaint_ctx.clone(),
+                                                        );
+                                                        ws_rx = Some(rx);
+                                                        cursor_rx = Some(crx);
+                                                        file_done_tx = Some(fd_tx);
+                                                        ws_cmd_tx = Some(wcmd_tx);
+                                                        sync_directory(&session, &store, &emit).await;
+                                                        emit_stats(&store, &cache, &emit);
+                                                    }
+                                                    Err(e) => emit(WorkerEvent::Error(format!("Xác nhận đăng nhập thất bại: {e}"))),
+                                                }
+                                            }
+                                            Err(e) => emit(WorkerEvent::Error(format!("Chờ quét QR thất bại: {e}"))),
+                                        }
+                                    }
+                                    Err(e) => emit(WorkerEvent::Error(format!("Không lấy được mã QR: {e}"))),
+                                }
+                            }
+                            UiCommand::RefreshDirectory => {
+                                sync_directory(&session, &store, &emit).await;
+                                emit_stats(&store, &cache, &emit);
+                            }
+                            UiCommand::SelectThread(tid) => {
+                                active_thread = Some(tid.clone());
+                                active_limit = 200;
+                                let _ = store.mark_thread_read(&tid);
+                                if let Ok(msgs) = store.get_messages(&tid, active_limit) {
+                                    if session.is_logged_in() && config.cache.auto_download_images {
+                                        for m in &msgs {
+                                            if (m.media_hash.is_none() && m.media_url.is_some())
+                                                || (m.thumb_hash.is_none() && m.media_thumb_url.is_some())
+                                            {
+                                                maybe_schedule_download(
+                                                    &session,
+                                                    &config,
+                                                    m,
+                                                    &mut in_flight_downloads,
+                                                    &dl_sem,
+                                                    &dl_done_tx,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    emit(WorkerEvent::MessagesLoaded {
+                                        thread_id: tid.clone(),
+                                        messages: msgs,
+                                    });
+                                }
+                                if let Ok(media_items) = store.list_thread_media(&tid, 120) {
+                                    emit(WorkerEvent::ThreadMediaLoaded {
+                                        thread_id: tid,
+                                        items: media_items,
+                                    });
+                                }
+                                if let Ok(threads) = store.list_threads(300) {
+                                    emit(WorkerEvent::ThreadsLoaded(threads));
+                                }
+                                emit_stats(&store, &cache, &emit);
+                            }
+                            UiCommand::MarkThreadRead(tid) => {
+                                let _ = store.mark_thread_read(&tid);
+                                if let Ok(threads) = store.list_threads(300) {
+                                    emit(WorkerEvent::ThreadsLoaded(threads));
+                                }
+                                emit_stats(&store, &cache, &emit);
+                            }
+                            UiCommand::SetThreadPinned { thread_id, pinned } => {
+                                let _ = store.set_thread_pinned(&thread_id, pinned);
+                                if let Ok(threads) = store.list_threads(300) {
+                                    emit(WorkerEvent::ThreadsLoaded(threads));
+                                }
+                            }
+                            UiCommand::SetThreadMuted { thread_id, muted } => {
+                                let _ = store.set_thread_muted(&thread_id, muted);
+                                if let Ok(threads) = store.list_threads(300) {
+                                    emit(WorkerEvent::ThreadsLoaded(threads));
+                                }
+                            }
+                            UiCommand::LoadThreadMedia(tid) => {
+                                if let Ok(items) = store.list_thread_media(&tid, 120) {
+                                    emit(WorkerEvent::ThreadMediaLoaded {
+                                        thread_id: tid,
+                                        items,
+                                    });
+                                }
+                            }
+                            UiCommand::LoadOlderHistory {
+                                thread_id,
+                                is_group,
+                                current_limit,
+                            } => {
+                                let next_limit = current_limit.saturating_add(200).min(5000);
+                                active_limit = next_limit;
+                                let is_cloud_self = session
+                                    .login
+                                    .as_ref()
+                                    .map(|l| !l.send2me_id.is_empty() && l.send2me_id == thread_id)
+                                    .unwrap_or(false);
+                                let mut fetched_remote = 0usize;
+
+                                if (is_group || is_cloud_self) && session.is_logged_in() {
+                                    let oldest_id = store
+                                        .oldest_message_in_thread(&thread_id)
+                                        .ok()
+                                        .flatten()
+                                        .map(|(id, _)| id);
+                                    let has_numeric_oldest = oldest_id
+                                        .as_deref()
+                                        .map(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                                        .unwrap_or(false);
+
+                                    let page_res = if has_numeric_oldest {
+                                        history::fetch_cloud_messages_page(
+                                            &session,
+                                            &thread_id,
+                                            oldest_id.as_deref(),
+                                            true,
+                                            50,
+                                        )
+                                        .await
+                                    } else {
+                                        match history::fetch_cloud_messages_page(
+                                            &session,
+                                            &thread_id,
+                                            None,
+                                            false,
+                                            50,
+                                        )
+                                        .await
+                                        {
+                                            Ok(p) if p.messages.is_empty() && p.is_old => {
+                                                history::fetch_cloud_messages_page(
+                                                    &session,
+                                                    &thread_id,
+                                                    p.next_cursor.as_deref(),
+                                                    true,
+                                                    50,
+                                                )
+                                                .await
+                                            }
+                                            other => other,
+                                        }
+                                    };
+
+                                    if let Ok(page) = page_res {
+                                        for m in page.messages {
+                                            let rec = chat_msg_to_record(m);
+                                            if store
+                                                .insert_message_with_options(&rec, is_group, false)
+                                                .unwrap_or(false)
+                                            {
+                                                fetched_remote += 1;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if let Some(ref tx) = ws_cmd_tx {
+                                    let _ = tx.send(WsClientCmd::PullOlder { is_group });
+                                }
+                                match store.get_messages(&thread_id, next_limit) {
+                                    Ok(list) => {
+                                        let count = list.len();
+                                        if session.is_logged_in() && config.cache.auto_download_images {
+                                            for m in &list {
+                                                if (m.media_hash.is_none() && m.media_url.is_some())
+                                                    || (m.thumb_hash.is_none() && m.media_thumb_url.is_some())
+                                                {
+                                                    maybe_schedule_download(
+                                                        &session,
+                                                        &config,
+                                                        m,
+                                                        &mut in_flight_downloads,
+                                                        &dl_sem,
+                                                        &dl_done_tx,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        emit(WorkerEvent::MessagesLoaded {
+                                            thread_id,
+                                            messages: list,
+                                        });
+                                        if fetched_remote > 0 {
+                                            if let Ok(threads) = store.list_threads(300) {
+                                                emit(WorkerEvent::ThreadsLoaded(threads));
+                                            }
+                                            emit_stats(&store, &cache, &emit);
+                                            emit(WorkerEvent::StatusBanner(format!(
+                                                "Đã kéo thêm {fetched_remote} tin lịch sử từ Zalo Cloud (đang hiển thị {count} tin)."
+                                            )));
+                                        } else {
+                                            emit(WorkerEvent::StatusBanner(format!(
+                                                "Đã nạp {count} tin từ bộ nhớ máy & gửi lệnh kéo tin cũ qua WebSocket."
+                                            )));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        emit(WorkerEvent::Error(format!(
+                                            "Không đọc được lịch sử cục bộ: {e}"
+                                        )));
+                                    }
+                                }
+                            }
+                            UiCommand::RequestEmojiPng(codepoint) => {
+                                let http_clone = emoji_http.clone();
+                                let dir_clone = data_dir.clone();
+                                let sem_clone = Arc::clone(&dl_sem);
+                                let tx_clone = evt_tx.clone();
+                                let ctx_clone = repaint_ctx.clone();
+                                tokio::spawn(async move {
+                                    let Ok(_permit) = sem_clone.acquire_owned().await else {
+                                        return;
+                                    };
+                                    if let Ok((w, h, rgba)) =
+                                        emoji::fetch_twemoji_rgba(&http_clone, &dir_clone, &codepoint)
+                                            .await
+                                    {
+                                        let _ = tx_clone.send(WorkerEvent::EmojiPngDecoded {
+                                            codepoint,
+                                            width: w,
+                                            height: h,
+                                            rgba,
+                                        });
+                                        ctx_clone.request_repaint();
+                                    }
+                                });
+                            }
+                            UiCommand::SearchStickers(keyword) => {
+                                let sess_clone = session.clone();
+                                let http_clone = emoji_http.clone();
+                                let cache_clone = cache.clone();
+                                let tx_clone = evt_tx.clone();
+                                let ctx_clone = repaint_ctx.clone();
+                                tokio::spawn(async move {
+                                    let (stickers, fallback_note) =
+                                        match chat::search_stickers(&sess_clone, &keyword, 20).await
+                                        {
+                                            Ok(list) if !list.is_empty() => (list, None),
+                                            Ok(_) => (
+                                                chat::builtin_onion_stickers(),
+                                                Some(format!(
+                                                    "Không có sticker khớp '{keyword}', hiển thị bộ Củ Hành mặc định."
+                                                )),
+                                            ),
+                                            Err(e) => (
+                                                chat::builtin_onion_stickers(),
+                                                Some(format!(
+                                                    "Gợi ý sticker tạm gián đoạn ({e}), hiển thị bộ Củ Hành có sẵn."
+                                                )),
+                                            ),
+                                        };
+                                    if let Some(note) = fallback_note {
+                                        let _ = tx_clone.send(WorkerEvent::StatusBanner(note));
+                                    }
+
+                                    let mut items = Vec::with_capacity(stickers.len());
+                                    for st in stickers {
+                                        let mut thumb_hash = None;
+                                        let raw_opt = match http_clone.get(&st.url).send().await {
+                                            Ok(r) if r.status().is_success() => {
+                                                r.bytes().await.ok().map(|b| b.to_vec())
+                                            }
+                                            _ => sess_clone
+                                                .download_trusted_bytes(&st.url, 2 * 1024 * 1024)
+                                                .await
+                                                .ok(),
+                                        };
+                                        if let Some(raw) = raw_opt {
+                                            let webp_opt = tokio::task::spawn_blocking(move || {
+                                                generate_webp_thumbnail(&raw, 128, 85.0)
+                                            })
+                                            .await
+                                            .ok()
+                                            .and_then(Result::ok)
+                                            .map(|g| g.webp_bytes);
+                                            if let Some(wb) = webp_opt {
+                                                if let Ok(th) = cache_clone.put_thumb_bytes(&wb) {
+                                                    if let Ok((w, h, rgba)) = decode_rgba(&wb) {
+                                                        let _ = tx_clone.send(
+                                                            WorkerEvent::ThumbnailDecoded {
+                                                                thumb_hash: th.clone(),
+                                                                width: w,
+                                                                height: h,
+                                                                rgba,
+                                                            },
+                                                        );
+                                                    }
+                                                    thumb_hash = Some(th);
+                                                }
+                                            }
+                                        }
+                                        items.push(StickerPreview {
+                                            info: st,
+                                            thumb_hash,
+                                        });
+                                    }
+                                    let _ = tx_clone.send(WorkerEvent::StickersFound(items));
+                                    ctx_clone.request_repaint();
+                                });
+                            }
+                            UiCommand::SendSticker {
+                                thread_id,
+                                is_group,
+                                sticker,
+                                thumb_hash,
+                            } => {
+                                match chat::send_sticker(
+                                    &session,
+                                    &thread_id,
+                                    is_group,
+                                    sticker.id,
+                                    sticker.cat_id,
+                                    sticker.sticker_type,
+                                )
+                                .await
+                                {
+                                    Ok(resp) => {
+                                        let now = chrono::Utc::now().timestamp_millis();
+                                        let server_id = chat::extract_sent_msg_id(&resp)
+                                            .unwrap_or_else(|| format!("local_stk_{now}"));
+                                        let rec = MessageRecord {
+                                            msg_id: server_id,
+                                            cli_msg_id: Some(now.to_string()),
+                                            thread_id: thread_id.clone(),
+                                            sender_id: session.own_uid(),
+                                            sender_name: "Bạn".into(),
+                                            is_self: true,
+                                            content: "[Sticker]".into(),
+                                            msg_type: "chat.sticker".into(),
+                                            media_hash: None,
+                                            media_url: Some(format!(
+                                                "sticker://{}/{}",
+                                                sticker.id, sticker.cat_id
+                                            )),
+                                            media_thumb_url: Some(sticker.url),
+                                            thumb_hash,
+                                            media_filename: Some(format!("sticker_{}.webp", sticker.id)),
+                                            media_size_bytes: None,
+                                            reactions_json: None,
+                                            is_recalled: false,
+                                            ts_ms: now,
+                                            synced_remote: false,
+                                        };
+                                        let _ = store.insert_message_with_options(&rec, is_group, false);
+                                        refresh_active_ui(&store, &cache, &thread_id, active_limit, &emit);
+                                    }
+                                    Err(e) => {
+                                        handle_api_error("Gửi sticker thất bại", &e, &mut ws_rx, &mut cursor_rx, &mut file_done_tx, &mut ws_cmd_tx, &emit);
+                                    }
+                                }
+                            }
+                            UiCommand::LoadPollDetail(poll_id) => {
+                                let sess_clone = session.clone();
+                                let tx_clone = evt_tx.clone();
+                                let ctx_clone = repaint_ctx.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(info) = group::get_poll_detail(&sess_clone, poll_id).await {
+                                        let _ = tx_clone.send(WorkerEvent::PollLoaded(info));
+                                        ctx_clone.request_repaint();
+                                    }
+                                });
+                            }
+                            UiCommand::VotePoll {
+                                poll_id,
+                                option_ids,
+                            } => {
+                                let sess_clone = session.clone();
+                                let tx_clone = evt_tx.clone();
+                                let ctx_clone = repaint_ctx.clone();
+                                tokio::spawn(async move {
+                                    match group::vote_poll(&sess_clone, poll_id, &option_ids).await {
+                                        Ok(_) => {
+                                            if let Ok(info) =
+                                                group::get_poll_detail(&sess_clone, poll_id).await
+                                            {
+                                                let _ = tx_clone.send(WorkerEvent::PollLoaded(info));
+                                            }
+                                            let _ = tx_clone.send(WorkerEvent::StatusBanner(
+                                                "Đã gửi bình chọn của bạn!".into(),
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            let _ = tx_clone.send(WorkerEvent::Error(format!(
+                                                "Bình chọn thất bại: {e}"
+                                            )));
+                                        }
+                                    }
+                                    ctx_clone.request_repaint();
+                                });
+                            }
+                            UiCommand::CreatePoll {
+                                group_id,
+                                question,
+                                options,
+                                allow_multi,
+                            } => {
+                                match group::create_poll(
+                                    &session,
+                                    &group_id,
+                                    &question,
+                                    &options,
+                                    allow_multi,
+                                )
+                                .await
+                                {
+                                    Ok(info) => {
+                                        let now = chrono::Utc::now().timestamp_millis();
+                                        let poll_url = if info.poll_id > 0 {
+                                            Some(format!("poll://{}", info.poll_id))
+                                        } else {
+                                            None
+                                        };
+                                        let rec = MessageRecord {
+                                            msg_id: format!("local_poll_{now}"),
+                                            cli_msg_id: Some(format!("local_poll_{now}")),
+                                            thread_id: group_id.clone(),
+                                            sender_id: session.own_uid(),
+                                            sender_name: "Bạn".into(),
+                                            is_self: true,
+                                            content: format!("📊 Bình chọn: {question}"),
+                                            msg_type: "group.poll".into(),
+                                            media_hash: None,
+                                            media_url: poll_url,
+                                            media_thumb_url: None,
+                                            thumb_hash: None,
+                                            media_filename: None,
+                                            media_size_bytes: None,
+                                            reactions_json: None,
+                                            is_recalled: false,
+                                            ts_ms: now,
+                                            synced_remote: false,
+                                        };
+                                        let _ = store.insert_message_with_options(&rec, true, false);
+                                        if info.poll_id > 0 {
+                                            emit(WorkerEvent::PollLoaded(info));
+                                        }
+                                        emit(WorkerEvent::StatusBanner("Đã tạo bình chọn nhóm!".into()));
+                                        refresh_active_ui(&store, &cache, &group_id, active_limit, &emit);
+                                    }
+                                    Err(e) => {
+                                        emit(WorkerEvent::Error(format!("Tạo bình chọn thất bại: {e}")));
+                                    }
+                                }
+                            }
+                            UiCommand::SearchMessages(q) => {
+                                match store.search_messages(&q, 50) {
+                                    Ok(hits) => emit(WorkerEvent::SearchResults(hits)),
+                                    Err(e) => emit(WorkerEvent::Error(format!("Lỗi tìm kiếm: {e}"))),
+                                }
+                            }
+                            UiCommand::SendMessage { local_id, thread_id, is_group, text } => {
+                                let res = if is_group {
+                                    chat::send_group_message(&session, &thread_id, &text).await
+                                } else {
+                                    chat::send_message(&session, &thread_id, &text).await
+                                };
+                                match res {
+                                    Ok(resp) => {
+                                        let now = chrono::Utc::now().timestamp_millis();
+                                        let server_id = chat::extract_sent_msg_id(&resp)
+                                            .unwrap_or_else(|| local_id.clone());
+                                        let rec = MessageRecord {
+                                            msg_id: server_id,
+                                            cli_msg_id: Some(now.to_string()),
+                                            thread_id: thread_id.clone(),
+                                            sender_id: session.own_uid(),
+                                            sender_name: "Bạn".into(),
+                                            is_self: true,
+                                            content: text,
+                                            msg_type: "webchat".into(),
+                                            media_hash: None,
+                                            media_url: None,
+                                            media_thumb_url: None,
+                                            thumb_hash: None,
+                                            media_filename: None,
+                                            media_size_bytes: None,
+                                            reactions_json: None,
+                                            is_recalled: false,
+                                            ts_ms: now,
+                                            synced_remote: false,
+                                        };
+                                        let _ = store.insert_message_with_options(&rec, is_group, false);
+                                        emit(WorkerEvent::MessageSendAck { local_id, success: true });
+                                        refresh_active_ui(&store, &cache, &thread_id, active_limit, &emit);
+                                    }
+                                    Err(e) => {
+                                        emit(WorkerEvent::MessageSendAck { local_id, success: false });
+                                        handle_api_error("Gửi tin nhắn thất bại", &e, &mut ws_rx, &mut cursor_rx, &mut file_done_tx, &mut ws_cmd_tx, &emit);
+                                    }
+                                }
+                            }
+                            UiCommand::SendReplyMessage { local_id, thread_id, is_group, text, quote } => {
+                                let res = chat::send_reply_message(&session, &thread_id, is_group, &text, &quote).await;
+                                match res {
+                                    Ok(resp) => {
+                                        let now = chrono::Utc::now().timestamp_millis();
+                                        let server_id = chat::extract_sent_msg_id(&resp)
+                                            .unwrap_or_else(|| local_id.clone());
+                                        let short_q: String = quote.text.chars().take(80).collect();
+                                        let formatted = format!("↪ {}: \"{short_q}\"\n{text}", quote.sender_name);
+                                        let rec = MessageRecord {
+                                            msg_id: server_id,
+                                            cli_msg_id: Some(now.to_string()),
+                                            thread_id: thread_id.clone(),
+                                            sender_id: session.own_uid(),
+                                            sender_name: "Bạn".into(),
+                                            is_self: true,
+                                            content: formatted,
+                                            msg_type: "webchat".into(),
+                                            media_hash: None,
+                                            media_url: None,
+                                            media_thumb_url: None,
+                                            thumb_hash: None,
+                                            media_filename: None,
+                                            media_size_bytes: None,
+                                            reactions_json: None,
+                                            is_recalled: false,
+                                            ts_ms: now,
+                                            synced_remote: false,
+                                        };
+                                        let _ = store.insert_message_with_options(&rec, is_group, false);
+                                        emit(WorkerEvent::MessageSendAck { local_id, success: true });
+                                        refresh_active_ui(&store, &cache, &thread_id, active_limit, &emit);
+                                    }
+                                    Err(e) => {
+                                        emit(WorkerEvent::MessageSendAck { local_id, success: false });
+                                        handle_api_error("Gửi trả lời thất bại", &e, &mut ws_rx, &mut cursor_rx, &mut file_done_tx, &mut ws_cmd_tx, &emit);
+                                    }
+                                }
+                            }
+                            UiCommand::SendReaction { thread_id, is_group, msg_id, cli_msg_id, reaction_key } => {
+                                if let Some(kind) = zalo_proto::ZALO_REACTIONS.iter().find(|r| r.key == reaction_key) {
+                                    match chat::send_reaction(&session, &thread_id, is_group, &msg_id, cli_msg_id.as_deref(), kind).await {
+                                        Ok(_) => {
+                                            let _ = store.add_reaction_local(&msg_id, &reaction_key);
+                                            refresh_active_ui(&store, &cache, &thread_id, active_limit, &emit);
+                                        }
+                                        Err(e) => handle_api_error("Thả cảm xúc thất bại", &e, &mut ws_rx, &mut cursor_rx, &mut file_done_tx, &mut ws_cmd_tx, &emit),
+                                    }
+                                }
+                            }
+                            UiCommand::UndoMessage { thread_id, is_group, msg_id, cli_msg_id } => {
+                                match chat::undo_message(&session, &thread_id, is_group, &msg_id, cli_msg_id.as_deref()).await {
+                                    Ok(_) => {
+                                        let _ = store.mark_message_recalled(&msg_id);
+                                        emit(WorkerEvent::StatusBanner("Đã thu hồi tin nhắn với mọi người.".into()));
+                                        refresh_active_ui(&store, &cache, &thread_id, active_limit, &emit);
+                                    }
+                                    Err(e) => handle_api_error("Thu hồi tin nhắn thất bại", &e, &mut ws_rx, &mut cursor_rx, &mut file_done_tx, &mut ws_cmd_tx, &emit),
+                                }
+                            }
+                            UiCommand::DeleteMessageForMe { thread_id, is_group, msg } => {
+                                let owner_id = if msg.is_self {
+                                    session.own_uid()
+                                } else {
+                                    msg.sender_id.clone()
+                                };
+                                let _ = chat::delete_message_for_me(
+                                    &session,
+                                    &thread_id,
+                                    is_group,
+                                    &msg.msg_id,
+                                    msg.cli_msg_id.as_deref(),
+                                    &owner_id,
+                                )
+                                .await;
+                                let _ = store.delete_message_local(&msg.msg_id);
+                                emit(WorkerEvent::StatusBanner("Đã xóa tin nhắn ở phía bạn.".into()));
+                                refresh_active_ui(&store, &cache, &thread_id, active_limit, &emit);
+                            }
+                            UiCommand::PinMessage { thread_id, is_group, msg } => {
+                                match chat::pin_message(
+                                    &session,
+                                    &thread_id,
+                                    is_group,
+                                    &msg.msg_id,
+                                    msg.cli_msg_id.as_deref(),
+                                    &msg.sender_id,
+                                    &msg.sender_name,
+                                    &msg.content,
+                                )
+                                .await
+                                {
+                                    Ok(_) => {
+                                        emit(WorkerEvent::PinnedBanner {
+                                            thread_id,
+                                            sender: msg.sender_name,
+                                            preview: msg.content,
+                                        });
+                                        emit(WorkerEvent::StatusBanner("Đã ghim tin nhắn lên đầu cuộc trò chuyện!".into()));
+                                    }
+                                    Err(e) => {
+                                        handle_api_error("Ghim tin nhắn thất bại", &e, &mut ws_rx, &mut cursor_rx, &mut file_done_tx, &mut ws_cmd_tx, &emit);
+                                    }
+                                }
+                            }
+                            UiCommand::EditMessage {
+                                thread_id,
+                                is_group,
+                                old_msg_id,
+                                old_cli_msg_id,
+                                new_text,
+                            } => {
+                                // Zalo has no native edit-in-place: recall old message + send updated text.
+                                if let Err(e) = chat::undo_message(
+                                    &session,
+                                    &thread_id,
+                                    is_group,
+                                    &old_msg_id,
+                                    old_cli_msg_id.as_deref(),
+                                )
+                                .await
+                                {
+                                    emit(WorkerEvent::Error(format!(
+                                        "Không thu hồi được tin cũ để sửa: {e}"
+                                    )));
+                                    continue;
+                                }
+                                let _ = store.mark_message_recalled(&old_msg_id);
+                                let send_res = if is_group {
+                                    chat::send_group_message(&session, &thread_id, &new_text).await
+                                } else {
+                                    chat::send_message(&session, &thread_id, &new_text).await
+                                };
+                                match send_res {
+                                    Ok(resp) => {
+                                        let now = chrono::Utc::now().timestamp_millis();
+                                        let server_id = chat::extract_sent_msg_id(&resp)
+                                            .unwrap_or_else(|| format!("local_edit_{now}"));
+                                        let rec = MessageRecord {
+                                            msg_id: server_id,
+                                            cli_msg_id: Some(now.to_string()),
+                                            thread_id: thread_id.clone(),
+                                            sender_id: session.own_uid(),
+                                            sender_name: "Bạn".into(),
+                                            is_self: true,
+                                            content: new_text,
+                                            msg_type: "webchat".into(),
+                                            media_hash: None,
+                                            media_url: None,
+                                            media_thumb_url: None,
+                                            thumb_hash: None,
+                                            media_filename: None,
+                                            media_size_bytes: None,
+                                            reactions_json: None,
+                                            is_recalled: false,
+                                            ts_ms: now,
+                                            synced_remote: false,
+                                        };
+                                        let _ = store.insert_message_with_options(&rec, is_group, false);
+                                        emit(WorkerEvent::StatusBanner(
+                                            "Đã sửa tin nhắn (thu hồi bản cũ & gửi bản mới).".into(),
+                                        ));
+                                        refresh_active_ui(&store, &cache, &thread_id, active_limit, &emit);
+                                    }
+                                    Err(e) => {
+                                        emit(WorkerEvent::Error(format!(
+                                            "Đã thu hồi tin cũ nhưng gửi bản sửa thất bại: {e}"
+                                        )));
+                                    }
+                                }
+                            }
+                            UiCommand::CopyImageToClipboard {
+                                media_hash,
+                                fallback_url,
+                            } => {
+                                let cache_clone = cache.clone();
+                                let vk_clone = vault_key.clone();
+                                let cfg_clone = config.clone();
+                                let dir_clone = data_dir.clone();
+                                let sess_clone = session.clone();
+                                let tx_clone = evt_tx.clone();
+                                let ctx_clone = repaint_ctx.clone();
+                                tokio::spawn(async move {
+                                    match resolve_original_bytes(
+                                        &cache_clone,
+                                        &dir_clone,
+                                        &cfg_clone,
+                                        &sess_clone,
+                                        vk_clone,
+                                        media_hash.as_deref(),
+                                        fallback_url.as_deref(),
+                                        EXPLICIT_DOWNLOAD_MAX_BYTES,
+                                    )
+                                    .await
+                                    {
+                                        Ok(bytes) => {
+                                            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                                                let (w, h, rgba) = decode_rgba(&bytes)?;
+                                                let mut cb = arboard::Clipboard::new()?;
+                                                cb.set_image(arboard::ImageData {
+                                                    width: w as usize,
+                                                    height: h as usize,
+                                                    bytes: std::borrow::Cow::Owned(rgba),
+                                                })?;
+                                                Ok(())
+                                            })
+                                            .await;
+                                            match res {
+                                                Ok(Ok(())) => {
+                                                    let _ = tx_clone.send(WorkerEvent::StatusBanner(
+                                                        "Đã sao chép hình ảnh vào Clipboard!".into(),
+                                                    ));
+                                                }
+                                                _ => {
+                                                    let _ = tx_clone.send(WorkerEvent::Error(
+                                                        "Không sao chép được hình ảnh vào Clipboard.".into(),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let _ = tx_clone.send(WorkerEvent::Error(format!(
+                                                "Không tải được ảnh để sao chép: {e}"
+                                            )));
+                                        }
+                                    }
+                                    ctx_clone.request_repaint();
+                                });
+                            }
+                            UiCommand::ForwardMessage { target_thread_id, target_is_group, msg } => {
+                                emit(WorkerEvent::StatusBanner("Đang chuyển tiếp tin nhắn...".into()));
+                                let is_photo = matches!(msg.msg_type.as_str(), "chat.photo" | "chat.gif" | "chat.doodle")
+                                    || msg.msg_type.contains("photo");
+                                let fwd_res: anyhow::Result<()> = async {
+                                    if is_photo && (msg.media_hash.is_some() || msg.media_url.is_some()) {
+                                        let bytes = resolve_original_bytes(
+                                            &cache,
+                                            &data_dir,
+                                            &config,
+                                            &session,
+                                            vault_key.clone(),
+                                            msg.media_hash.as_deref(),
+                                            msg.media_url.as_deref(),
+                                            EXPLICIT_DOWNLOAD_MAX_BYTES,
+                                        )
+                                        .await?;
+                                        let (w, h, _) = decode_rgba(&bytes).unwrap_or((800, 600, Vec::new()));
+                                        let fname = msg.media_filename.clone().unwrap_or_else(|| "forwarded.jpg".into());
+                                        media::upload_and_send_photo(&session, &target_thread_id, target_is_group, &bytes, &fname, w, h).await?;
+                                    } else if target_is_group {
+                                        chat::send_group_message(&session, &target_thread_id, &msg.content).await?;
+                                    } else {
+                                        chat::send_message(&session, &target_thread_id, &msg.content).await?;
+                                    }
+                                    Ok(())
+                                }.await;
+                                match fwd_res {
+                                    Ok(()) => emit(WorkerEvent::StatusBanner("Đã chuyển tiếp tin nhắn thành công!".into())),
+                                    Err(e) => handle_api_error("Chuyển tiếp thất bại", &e, &mut ws_rx, &mut cursor_rx, &mut file_done_tx, &mut ws_cmd_tx, &emit),
+                                }
+                            }
+                            UiCommand::SendImage { thread_id, is_group, bytes, filename, width, height } => {
+                                emit(WorkerEvent::StatusBanner(format!("Đang tải ảnh '{filename}' lên Zalo...")));
+                                match media::upload_and_send_photo(
+                                    &session,
+                                    &thread_id,
+                                    is_group,
+                                    &bytes,
+                                    &filename,
+                                    width,
+                                    height,
+                                )
+                                .await
+                                {
+                                    Ok(uploaded) => {
+                                        let now = chrono::Utc::now().timestamp_millis();
+                                        let media_hash = cache.put_bytes(&bytes).ok();
+                                        let thumb_hash = generate_webp_thumbnail(
+                                            &bytes,
+                                            config.cache.thumb_max_px,
+                                            config.cache.thumb_webp_quality,
+                                        )
+                                        .ok()
+                                        .and_then(|t| cache.put_thumb_bytes(&t.webp_bytes).ok());
+
+                                        if let Some(ref mh) = media_hash {
+                                            let _ = store.record_media_blob(&MediaBlobMeta {
+                                                blake3_hash: mh.clone(),
+                                                orig_filename: filename.clone(),
+                                                mime_type: guess_mime(&filename).into(),
+                                                size_bytes: bytes.len() as i64,
+                                                remote_key: None,
+                                                tier: "cold".into(),
+                                                created_ts_ms: now,
+                                                thumb_hash: thumb_hash.clone(),
+                                                vault_status: "pending".into(),
+                                                source_url: Some(uploaded.hd_url.clone()),
+                                                retry_count: 0,
+                                            });
+                                        }
+
+                                        let rec = MessageRecord {
+                                            msg_id: format!("local_img_{now}"),
+                                            cli_msg_id: Some(format!("local_img_{now}")),
+                                            thread_id: thread_id.clone(),
+                                            sender_id: session.own_uid(),
+                                            sender_name: "Bạn".into(),
+                                            is_self: true,
+                                            content: "[Hình ảnh]".into(),
+                                            msg_type: "chat.photo".into(),
+                                            media_hash,
+                                            media_url: Some(uploaded.hd_url),
+                                            media_thumb_url: Some(uploaded.thumb_url),
+                                            thumb_hash,
+                                            media_filename: Some(filename.clone()),
+                                            media_size_bytes: Some(bytes.len() as i64),
+                                            reactions_json: None,
+                                            is_recalled: false,
+                                            ts_ms: now,
+                                            synced_remote: false,
+                                        };
+                                        let _ = store.insert_message_with_options(&rec, is_group, false);
+                                        emit(WorkerEvent::StatusBanner(format!("Đã gửi ảnh '{filename}'.")));
+                                        refresh_active_ui(&store, &cache, &thread_id, active_limit, &emit);
+                                    }
+                                    Err(e) => handle_api_error("Gửi ảnh thất bại", &e, &mut ws_rx, &mut cursor_rx, &mut file_done_tx, &mut ws_cmd_tx, &emit),
+                                }
+                            }
+                            UiCommand::SendFile { thread_id, is_group, path } => {
+                                let filename = path
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "file.bin".into());
+                                emit(WorkerEvent::StatusBanner(format!("Đang tải tệp '{filename}' lên Zalo...")));
+                                match tokio::fs::read(&path).await {
+                                    Ok(bytes) => {
+                                        let fd_rx = file_done_tx.as_ref().map(|tx| tx.subscribe());
+                                        match media::upload_and_send_file(
+                                            &session,
+                                            &thread_id,
+                                            is_group,
+                                            &bytes,
+                                            &filename,
+                                            fd_rx,
+                                        )
+                                        .await
+                                        {
+                                            Ok(uploaded) => {
+                                                let now = chrono::Utc::now().timestamp_millis();
+                                                let media_hash = cache.put_bytes(&bytes).ok();
+                                                if let Some(ref mh) = media_hash {
+                                                    let _ = store.record_media_blob(&MediaBlobMeta {
+                                                        blake3_hash: mh.clone(),
+                                                        orig_filename: filename.clone(),
+                                                        mime_type: guess_mime(&filename).into(),
+                                                        size_bytes: bytes.len() as i64,
+                                                        remote_key: None,
+                                                        tier: "cold".into(),
+                                                        created_ts_ms: now,
+                                                        thumb_hash: None,
+                                                        vault_status: "pending".into(),
+                                                        source_url: Some(uploaded.file_url.clone()),
+                                                        retry_count: 0,
+                                                    });
+                                                }
+                                                let rec = MessageRecord {
+                                                    msg_id: format!("local_file_{now}"),
+                                                    cli_msg_id: Some(format!("local_file_{now}")),
+                                                    thread_id: thread_id.clone(),
+                                                    sender_id: session.own_uid(),
+                                                    sender_name: "Bạn".into(),
+                                                    is_self: true,
+                                                    content: filename.clone(),
+                                                    msg_type: "share.file".into(),
+                                                    media_hash,
+                                                    media_url: Some(uploaded.file_url),
+                                                    media_thumb_url: None,
+                                                    thumb_hash: None,
+                                                    media_filename: Some(filename.clone()),
+                                                    media_size_bytes: Some(bytes.len() as i64),
+                                                    reactions_json: None,
+                                                    is_recalled: false,
+                                                    ts_ms: now,
+                                                    synced_remote: false,
+                                                };
+                                                let _ = store.insert_message_with_options(&rec, is_group, false);
+                                                emit(WorkerEvent::StatusBanner(format!("Đã gửi tệp '{filename}'.")));
+                                                refresh_active_ui(&store, &cache, &thread_id, active_limit, &emit);
+                                            }
+                                            Err(e) => handle_api_error("Gửi tệp thất bại", &e, &mut ws_rx, &mut cursor_rx, &mut file_done_tx, &mut ws_cmd_tx, &emit),
+                                        }
+                                    }
+                                    Err(e) => emit(WorkerEvent::Error(format!("Không đọc được tệp: {e}"))),
+                                }
+                            }
+                            UiCommand::RequestThumbnail(thumb_hash) => {
+                                let cache_clone = cache.clone();
+                                let vk_clone = vault_key.clone();
+                                let cfg_clone = config.clone();
+                                let dir_clone = data_dir.clone();
+                                let tx_clone = evt_tx.clone();
+                                let ctx_clone = repaint_ctx.clone();
+                                tokio::spawn(async move {
+                                    let mut bytes = cache_clone.get_thumb_bytes(&thumb_hash).ok().flatten();
+                                    if bytes.is_none() {
+                                        if let Some(key) = vk_clone {
+                                            if let Ok(Some(remote)) =
+                                                fetch_vault_thumb(&dir_clone, &cfg_clone, key, &thumb_hash).await
+                                            {
+                                                let _ = cache_clone.put_thumb_bytes(&remote);
+                                                bytes = Some(remote);
+                                            }
+                                        }
+                                    }
+                                    if let Some(raw) = bytes {
+                                        if let Ok(Ok((w, h, rgba))) =
+                                            tokio::task::spawn_blocking(move || decode_rgba(&raw)).await
+                                        {
+                                            let _ = tx_clone.send(WorkerEvent::ThumbnailDecoded {
+                                                thumb_hash,
+                                                width: w,
+                                                height: h,
+                                                rgba,
+                                            });
+                                            ctx_clone.request_repaint();
+                                        }
+                                    }
+                                });
+                            }
+                            UiCommand::RequestAvatar { id, url } => {
+                                let sess_clone = session.clone();
+                                let cache_clone = cache.clone();
+                                let sem_clone = Arc::clone(&dl_sem);
+                                let tx_clone = evt_tx.clone();
+                                let ctx_clone = repaint_ctx.clone();
+                                tokio::spawn(async move {
+                                    let Ok(_permit) = sem_clone.acquire_owned().await else {
+                                        return;
+                                    };
+                                    let key_hash = blake3::hash(url.as_bytes()).to_hex().to_string();
+                                    let cached = cache_clone.get_thumb_bytes(&key_hash).ok().flatten();
+                                    let raw = match cached {
+                                        Some(b) => Some(b),
+                                        None => {
+                                            match sess_clone.download_trusted_bytes(&url, 512 * 1024).await {
+                                                Ok(b) => {
+                                                    if let Ok(thumb) = generate_webp_thumbnail(&b, 80, 75.0) {
+                                                        let path = cache_clone.path_for_thumb(&key_hash);
+                                                        if let Some(parent) = path.parent() {
+                                                            let _ = std::fs::create_dir_all(parent);
+                                                        }
+                                                        let _ = std::fs::write(&path, &thumb.webp_bytes);
+                                                        Some(thumb.webp_bytes)
+                                                    } else {
+                                                        Some(b)
+                                                    }
+                                                }
+                                                Err(_) => None,
+                                            }
+                                        }
+                                    };
+                                    if let Some(bytes) = raw {
+                                        if let Ok(Ok((w, h, rgba))) =
+                                            tokio::task::spawn_blocking(move || decode_rgba(&bytes)).await
+                                        {
+                                            let _ = tx_clone.send(WorkerEvent::AvatarDecoded {
+                                                id,
+                                                width: w,
+                                                height: h,
+                                                rgba,
+                                            });
+                                            ctx_clone.request_repaint();
+                                        }
+                                    }
+                                });
+                            }
+                            UiCommand::RequestFullImage { media_hash, fallback_url } => {
+                                let cache_clone = cache.clone();
+                                let vk_clone = vault_key.clone();
+                                let cfg_clone = config.clone();
+                                let dir_clone = data_dir.clone();
+                                let sess_clone = session.clone();
+                                let tx_clone = evt_tx.clone();
+                                let ctx_clone = repaint_ctx.clone();
+                                tokio::spawn(async move {
+                                    let raw = resolve_original_bytes(
+                                        &cache_clone,
+                                        &dir_clone,
+                                        &cfg_clone,
+                                        &sess_clone,
+                                        vk_clone,
+                                        media_hash.as_deref(),
+                                        fallback_url.as_deref(),
+                                        EXPLICIT_DOWNLOAD_MAX_BYTES,
+                                    )
+                                    .await;
+                                    match raw {
+                                        Ok(bytes) => {
+                                            match tokio::task::spawn_blocking(move || decode_rgba(&bytes)).await {
+                                                Ok(Ok((w, h, rgba))) => {
+                                                    let _ = tx_clone.send(WorkerEvent::FullImageDecoded {
+                                                        width: w,
+                                                        height: h,
+                                                        rgba,
+                                                    });
+                                                }
+                                                _ => {
+                                                    let _ = tx_clone.send(WorkerEvent::Error("Không giải mã được ảnh gốc.".into()));
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let _ = tx_clone.send(WorkerEvent::Error(format!("Không tải được ảnh gốc: {e}")));
+                                        }
+                                    }
+                                    ctx_clone.request_repaint();
+                                });
+                            }
+                            UiCommand::SaveAttachmentToPath { media_hash, fallback_url, dest_path } => {
+                                let cache_clone = cache.clone();
+                                let vk_clone = vault_key.clone();
+                                let cfg_clone = config.clone();
+                                let dir_clone = data_dir.clone();
+                                let sess_clone = session.clone();
+                                let tx_clone = evt_tx.clone();
+                                let ctx_clone = repaint_ctx.clone();
+                                tokio::spawn(async move {
+                                    match resolve_original_bytes(
+                                        &cache_clone,
+                                        &dir_clone,
+                                        &cfg_clone,
+                                        &sess_clone,
+                                        vk_clone,
+                                        media_hash.as_deref(),
+                                        fallback_url.as_deref(),
+                                        EXPLICIT_DOWNLOAD_MAX_BYTES,
+                                    )
+                                    .await
+                                    {
+                                        Ok(bytes) => {
+                                            match tokio::fs::write(&dest_path, &bytes).await {
+                                                Ok(()) => {
+                                                    let _ = tx_clone.send(WorkerEvent::StatusBanner(format!(
+                                                        "Đã lưu tệp tại {}",
+                                                        dest_path.display()
+                                                    )));
+                                                }
+                                                Err(e) => {
+                                                    let _ = tx_clone.send(WorkerEvent::Error(format!(
+                                                        "Không ghi được tệp: {e}"
+                                                    )));
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let _ = tx_clone.send(WorkerEvent::Error(format!(
+                                                "Không lấy được dữ liệu tệp: {e}"
+                                            )));
+                                        }
+                                    }
+                                    ctx_clone.request_repaint();
+                                });
+                            }
+                            UiCommand::OpenAttachment { media_hash, fallback_url, filename } => {
+                                let cache_clone = cache.clone();
+                                let vk_clone = vault_key.clone();
+                                let cfg_clone = config.clone();
+                                let dir_clone = data_dir.clone();
+                                let sess_clone = session.clone();
+                                let tx_clone = evt_tx.clone();
+                                let ctx_clone = repaint_ctx.clone();
+                                tokio::spawn(async move {
+                                    let _ = tx_clone.send(WorkerEvent::StatusBanner(format!("Đang tải '{filename}' để mở...")));
+                                    ctx_clone.request_repaint();
+                                    match resolve_original_bytes(
+                                        &cache_clone,
+                                        &dir_clone,
+                                        &cfg_clone,
+                                        &sess_clone,
+                                        vk_clone,
+                                        media_hash.as_deref(),
+                                        fallback_url.as_deref(),
+                                        EXPLICIT_DOWNLOAD_MAX_BYTES,
+                                    )
+                                    .await
+                                    {
+                                        Ok(bytes) => {
+                                            let open_dir = dir_clone.join("opened_files");
+                                            let _ = tokio::fs::create_dir_all(&open_dir).await;
+                                            let safe_name = sanitize_filename(&filename);
+                                            let target = open_dir.join(safe_name);
+                                            if let Err(e) = tokio::fs::write(&target, &bytes).await {
+                                                let _ = tx_clone.send(WorkerEvent::Error(format!(
+                                                    "Không tạo được tệp tạm để mở: {e}"
+                                                )));
+                                            } else if let Err(e) = open_path_with_os(&target) {
+                                                let _ = tx_clone.send(WorkerEvent::Error(format!(
+                                                    "Không mở được tệp: {e}"
+                                                )));
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let _ = tx_clone.send(WorkerEvent::Error(format!(
+                                                "Không tải được tệp để mở: {e}"
+                                            )));
+                                        }
+                                    }
+                                    ctx_clone.request_repaint();
+                                });
+                            }
+                            UiCommand::UnlockVault(passphrase) => {
+                                match VaultKey::derive_from_passphrase(&passphrase, b"zalorust-vault-v1") {
+                                    Ok(key) => {
+                                        vault_key = Some(key.clone());
+                                        emit(WorkerEvent::VaultStateChanged { unlocked: true });
+                                        emit(WorkerEvent::StatusBanner(
+                                            "Đã mở khóa E2EE Vault trong RAM. Đang kiểm tra hàng đợi ảnh/tệp...".into(),
+                                        ));
+                                        if config.sync.auto_archive_media {
+                                            if let Ok(n) = run_media_archive_drain(&data_dir, &config, key, &store, &cache).await {
+                                                if n > 0 {
+                                                    emit(WorkerEvent::StatusBanner(format!(
+                                                        "Đã archive E2EE {n} ảnh/tệp lên Vault trước khi link hết hạn."
+                                                    )));
+                                                }
+                                            }
+                                            emit_stats(&store, &cache, &emit);
+                                        }
+                                    }
+                                    Err(e) => emit(WorkerEvent::Error(format!("Lỗi tạo khóa E2EE: {e}"))),
+                                }
+                            }
+                            UiCommand::LockVault => {
+                                vault_key = None;
+                                emit(WorkerEvent::VaultStateChanged { unlocked: false });
+                                emit(WorkerEvent::StatusBanner("Đã khóa E2EE Vault (xóa khóa khỏi RAM).".into()));
+                            }
+                            UiCommand::SyncNow => {
+                                let Some(key) = vault_key.clone() else {
+                                    emit(WorkerEvent::Error("Hãy mở khóa E2EE Vault trước khi đồng bộ.".into()));
+                                    continue;
+                                };
+                                emit(WorkerEvent::StatusBanner("Đang mã hóa E2EE & đồng bộ tin nhắn + media...".into()));
+                                match run_full_vault_sync(&data_dir, &config, key, &store, &cache).await {
+                                    Ok((pushed, pulled, media_archived)) => {
+                                        last_auto_sync = Instant::now();
+                                        let now_ms = chrono::Utc::now().timestamp_millis();
+                                        emit(WorkerEvent::AutoSyncCompleted {
+                                            pushed,
+                                            pulled,
+                                            media_archived,
+                                            ts_ms: now_ms,
+                                        });
+                                        emit(WorkerEvent::StatusBanner(format!(
+                                            "Đồng bộ E2EE xong: đẩy {pushed} tin, kéo {pulled} tin, archive {media_archived} media."
+                                        )));
+                                        if let Ok(threads) = store.list_threads(300) {
+                                            emit(WorkerEvent::ThreadsLoaded(threads));
+                                        }
+                                        if pulled > 0 {
+                                            if let Some(ref tid) = active_thread {
+                                                if let Ok(list) = store.get_messages(tid, active_limit) {
+                                                    emit(WorkerEvent::MessagesLoaded {
+                                                        thread_id: tid.clone(),
+                                                        messages: list,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        emit_stats(&store, &cache, &emit);
+                                    }
+                                    Err(e) => emit(WorkerEvent::Error(format!("Lỗi đồng bộ E2EE: {e}"))),
+                                }
+                            }
+                            UiCommand::SendTyping {
+                                thread_id,
+                                is_group,
+                            } => {
+                                if !session.is_logged_in() {
+                                    continue;
+                                }
+                                let is_self_cloud = session
+                                    .login
+                                    .as_ref()
+                                    .is_some_and(|l| !l.send2me_id.is_empty() && l.send2me_id == thread_id);
+                                if is_self_cloud || thread_id == session.own_uid() {
+                                    continue;
+                                }
+                                let should_send = last_typing_sent_map
+                                    .get(&thread_id)
+                                    .map(|t| t.elapsed() >= Duration::from_secs(3))
+                                    .unwrap_or(true);
+                                if should_send {
+                                    last_typing_sent_map.insert(thread_id.clone(), Instant::now());
+                                    let sess_clone = session.clone();
+                                    tokio::spawn(async move {
+                                        let _ = chat::send_typing_indicator(
+                                            &sess_clone,
+                                            &thread_id,
+                                            is_group,
+                                        )
+                                        .await;
+                                    });
+                                }
+                            }
+                            UiCommand::CheckForUpdates => {
+                                let url = config.desktop.update_manifest_url.clone();
+                                let tx_clone = evt_tx.clone();
+                                let ctx_clone = repaint_ctx.clone();
+                                tokio::spawn(async move {
+                                    let res = updater::check_for_update(&url)
+                                        .await
+                                        .map_err(|e| e.to_string());
+                                    let _ = tx_clone.send(WorkerEvent::UpdateCheckResult(res));
+                                    ctx_clone.request_repaint();
+                                });
+                            }
+                            UiCommand::InstallUpdate(info) => {
+                                if auto_update_triggered_version.as_deref() == Some(info.version.as_str()) {
+                                    continue;
+                                }
+                                auto_update_triggered_version = Some(info.version.clone());
+                                let updates_dir = data_dir.join("updates");
+                                let tx_clone = evt_tx.clone();
+                                let ctx_clone = repaint_ctx.clone();
+                                emit(WorkerEvent::StatusBanner(format!(
+                                    "Đang tải bản cập nhật v{} và xác thực SHA-256...",
+                                    info.version
+                                )));
+                                tokio::spawn(async move {
+                                    match updater::download_and_verify_update(&info, &updates_dir).await {
+                                        Ok(path) => {
+                                            match updater::launch_silent_installer(&path) {
+                                                Ok(()) => {
+                                                    let _ = tx_clone.send(
+                                                        WorkerEvent::UpdateReadyToRestart(format!(
+                                                            "Đã xác thực SHA-256 cho v{}! Đang chạy trình cài đặt tự động...",
+                                                            info.version
+                                                        )),
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    let _ = tx_clone.send(WorkerEvent::Error(format!(
+                                                        "Không khởi chạy được trình cài đặt: {e}"
+                                                    )));
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let _ = tx_clone.send(WorkerEvent::Error(format!(
+                                                "Cập nhật thất bại: {e}"
+                                            )));
+                                        }
+                                    }
+                                    ctx_clone.request_repaint();
+                                });
+                            }
+                            UiCommand::SaveConfig(new_cfg) => {
+                                let new_cfg = *new_cfg;
+                                match new_cfg.save_to_dir(&data_dir) {
+                                    Ok(()) => {
+                                        let _ = cache.set_max_bytes(new_cfg.max_cache_bytes());
+                                        config = new_cfg.clone();
+                                        emit(WorkerEvent::ConfigLoaded(Box::new(new_cfg)));
+                                        emit(WorkerEvent::StatusBanner(
+                                            "Đã lưu config.toml (mọi khóa bí mật đã bọc Windows DPAPI).".into(),
+                                        ));
+                                        emit_stats(&store, &cache, &emit);
+                                    }
+                                    Err(e) => emit(WorkerEvent::Error(format!("Lưu config.toml thất bại: {e}"))),
+                                }
+                            }
+                            UiCommand::ConnectCloudOAuth {
+                                provider,
+                                client_id,
+                                client_secret,
+                                root_folder,
+                            } => {
+                                let label = match provider {
+                                    OAuthProvider::OneDrive => "OneDrive",
+                                    OAuthProvider::GoogleDrive => "Google Drive",
+                                };
+                                emit(WorkerEvent::CloudStorageStatus(format!(
+                                    "Đang mở trình duyệt đăng nhập {label} (chờ xác nhận tối đa 3 phút)..."
+                                )));
+                                let cmd_self = cmd_tx_self.clone();
+                                let tx_clone = evt_tx.clone();
+                                let ctx_clone = repaint_ctx.clone();
+                                tokio::spawn(async move {
+                                    let sec_opt = if client_secret.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(client_secret.as_str())
+                                    };
+                                    match run_loopback_pkce_flow(
+                                        provider,
+                                        &client_id,
+                                        sec_opt,
+                                        open_url_in_browser,
+                                    )
+                                    .await
+                                    {
+                                        Ok(tokens) => {
+                                            let Some(rt) = tokens
+                                                .refresh_token
+                                                .filter(|s| !s.trim().is_empty())
+                                            else {
+                                                let _ = tx_clone.send(WorkerEvent::Error(format!(
+                                                    "{label} không trả về refresh_token. Hãy thử đăng nhập lại và cấp đủ quyền."
+                                                )));
+                                                ctx_clone.request_repaint();
+                                                return;
+                                            };
+                                            let folder = if root_folder.trim().is_empty() {
+                                                "ZaloRust_E2EE_Vault".to_string()
+                                            } else {
+                                                root_folder.trim().to_string()
+                                            };
+                                            let account_label = match provider {
+                                                OAuthProvider::OneDrive => {
+                                                    let od_cfg = zalo_sync::OneDriveConfig {
+                                                        client_id: client_id.trim().to_string(),
+                                                        client_secret: client_secret.clone(),
+                                                        refresh_token: rt.clone(),
+                                                        root_folder: folder.clone(),
+                                                    };
+                                                    match OneDriveBlobStore::new(od_cfg) {
+                                                        Ok(od) => match od.probe_drive_quota().await
+                                                        {
+                                                            Ok((owner, total, used)) => {
+                                                                format_quota_label(
+                                                                    &owner, used, total,
+                                                                )
+                                                            }
+                                                            Err(_) => "Đã kết nối OneDrive".into(),
+                                                        },
+                                                        Err(_) => "Đã kết nối OneDrive".into(),
+                                                    }
+                                                }
+                                                OAuthProvider::GoogleDrive => {
+                                                    let gd_cfg = zalo_sync::GoogleDriveConfig {
+                                                        client_id: client_id.trim().to_string(),
+                                                        client_secret: client_secret.clone(),
+                                                        refresh_token: rt.clone(),
+                                                        root_folder: folder.clone(),
+                                                    };
+                                                    match GoogleDriveBlobStore::new(gd_cfg) {
+                                                        Ok(gd) => match gd.probe_drive_quota().await
+                                                        {
+                                                            Ok((user, limit, used)) => {
+                                                                format_quota_label(
+                                                                    &user, used, limit,
+                                                                )
+                                                            }
+                                                            Err(_) => {
+                                                                "Đã kết nối Google Drive".into()
+                                                            }
+                                                        },
+                                                        Err(_) => "Đã kết nối Google Drive".into(),
+                                                    }
+                                                }
+                                            };
+                                            let _ = cmd_self.send(UiCommand::ApplyCloudOAuthResult {
+                                                provider,
+                                                client_id: client_id.trim().to_string(),
+                                                client_secret,
+                                                root_folder: folder,
+                                                refresh_token: rt,
+                                                account_label,
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = tx_clone.send(WorkerEvent::CloudStorageStatus(
+                                                format!("Lỗi kết nối {label}: {e}"),
+                                            ));
+                                            let _ = tx_clone.send(WorkerEvent::Error(format!(
+                                                "Đăng nhập {label} thất bại: {e}"
+                                            )));
+                                            ctx_clone.request_repaint();
+                                        }
+                                    }
+                                });
+                            }
+                            UiCommand::ApplyCloudOAuthResult {
+                                provider,
+                                client_id,
+                                client_secret,
+                                root_folder,
+                                refresh_token,
+                                account_label,
+                            } => {
+                                let label = match provider {
+                                    OAuthProvider::OneDrive => "OneDrive",
+                                    OAuthProvider::GoogleDrive => "Google Drive",
+                                };
+                                let mut updated = config.clone();
+                                match provider {
+                                    OAuthProvider::OneDrive => {
+                                        updated.sync.backend = StorageBackend::OneDrive;
+                                        updated.sync.onedrive.client_id = client_id;
+                                        updated.sync.onedrive.client_secret = client_secret;
+                                        updated.sync.onedrive.refresh_token = refresh_token;
+                                        updated.sync.onedrive.root_folder = root_folder;
+                                        updated.sync.onedrive.account_label = account_label.clone();
+                                    }
+                                    OAuthProvider::GoogleDrive => {
+                                        updated.sync.backend = StorageBackend::GoogleDrive;
+                                        updated.sync.gdrive.client_id = client_id;
+                                        updated.sync.gdrive.client_secret = client_secret;
+                                        updated.sync.gdrive.refresh_token = refresh_token;
+                                        updated.sync.gdrive.root_folder = root_folder;
+                                        updated.sync.gdrive.account_label = account_label.clone();
+                                    }
+                                }
+                                if let Err(e) = updated.save_to_dir(&data_dir) {
+                                    emit(WorkerEvent::Error(format!(
+                                        "Lưu token {label} thất bại: {e}"
+                                    )));
+                                } else {
+                                    config = updated.clone();
+                                    emit(WorkerEvent::ConfigLoaded(Box::new(updated)));
+                                    emit(WorkerEvent::CloudStorageStatus(format!(
+                                        "✓ Kết nối {label} thành công: {account_label} (token đã bọc Windows DPAPI)."
+                                    )));
+                                    emit(WorkerEvent::StatusBanner(format!(
+                                        "Đã kết nối {label} thành công! Mọi bản sao E2EE sẽ lưu trực tiếp lên kho của bạn."
+                                    )));
+                                }
+                            }
+                            UiCommand::DisconnectCloudOAuth(provider) => {
+                                let mut updated = config.clone();
+                                match provider {
+                                    OAuthProvider::OneDrive => {
+                                        updated.sync.onedrive.refresh_token.clear();
+                                        updated.sync.onedrive.account_label.clear();
+                                    }
+                                    OAuthProvider::GoogleDrive => {
+                                        updated.sync.gdrive.refresh_token.clear();
+                                        updated.sync.gdrive.account_label.clear();
+                                    }
+                                }
+                                let _ = updated.save_to_dir(&data_dir);
+                                config = updated.clone();
+                                emit(WorkerEvent::ConfigLoaded(Box::new(updated)));
+                                emit(WorkerEvent::CloudStorageStatus("Đã ngắt kết nối và xóa refresh token an toàn.".into()));
+                            }
+                            UiCommand::TestCloudStorage => {
+                                let cfg_clone = config.clone();
+                                let tx_clone = evt_tx.clone();
+                                let ctx_clone = repaint_ctx.clone();
+                                tokio::spawn(async move {
+                                    let msg = match cfg_clone.sync.effective_backend() {
+                                        StorageBackend::OneDrive => {
+                                            match cfg_clone.sync.onedrive.to_onedrive_config() {
+                                                Some(od_cfg) => match OneDriveBlobStore::new(od_cfg) {
+                                                    Ok(od) => match od.probe_drive_quota().await {
+                                                        Ok((owner, total, used)) => format!(
+                                                            "✓ OneDrive OK — {}",
+                                                            format_quota_label(&owner, used, total)
+                                                        ),
+                                                        Err(e) => format!("✗ Lỗi OneDrive: {e}"),
+                                                    },
+                                                    Err(e) => format!("✗ Lỗi khởi tạo OneDrive: {e}"),
+                                                },
+                                                None => "Chưa đăng nhập OneDrive.".into(),
+                                            }
+                                        }
+                                        StorageBackend::GoogleDrive => {
+                                            match cfg_clone.sync.gdrive.to_gdrive_config() {
+                                                Some(gd_cfg) => match GoogleDriveBlobStore::new(gd_cfg) {
+                                                    Ok(gd) => match gd.probe_drive_quota().await {
+                                                        Ok((user, limit, used)) => format!(
+                                                            "✓ Google Drive OK — {}",
+                                                            format_quota_label(&user, used, limit)
+                                                        ),
+                                                        Err(e) => format!("✗ Lỗi Google Drive: {e}"),
+                                                    },
+                                                    Err(e) => format!("✗ Lỗi khởi tạo Google Drive: {e}"),
+                                                },
+                                                None => "Chưa đăng nhập Google Drive.".into(),
+                                            }
+                                        }
+                                        StorageBackend::S3 => {
+                                            if cfg_clone.sync.hot_s3.to_s3_config().is_some()
+                                                && cfg_clone.sync.cold_s3.to_s3_config().is_some()
+                                            {
+                                                "✓ Đã đủ cấu hình S3 Hot & Cold (hãy bấm 'Đồng bộ E2EE ngay' để kiểm tra ghi/đọc).".into()
+                                            } else {
+                                                "✗ Thiếu Endpoint / Bucket / Access Key / Secret Key cho S3.".into()
+                                            }
+                                        }
+                                        StorageBackend::Local => {
+                                            "✓ Đang dùng kho cục bộ (vault_hot / vault_cold).".into()
+                                        }
+                                    };
+                                    let _ = tx_clone.send(WorkerEvent::CloudStorageStatus(msg));
+                                    ctx_clone.request_repaint();
+                                });
+                            }
+                            UiCommand::StartPhoneSync { max_conversations } => {
+                                match phone_sync.start(&store, &ws_cmd_tx, max_conversations) {
+                                    Ok(prog) => {
+                                        emit(WorkerEvent::StatusBanner(prog.status.clone()));
+                                        emit(WorkerEvent::PhoneSyncUpdated(prog));
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("Không bắt đầu được đồng bộ điện thoại: {e}");
+                                        emit(WorkerEvent::Error(msg.clone()));
+                                        emit(WorkerEvent::PhoneSyncUpdated(PhoneSyncProgress {
+                                            running: false,
+                                            progress: 0.0,
+                                            discovered_convs: 0,
+                                            imported_messages: 0,
+                                            status: msg,
+                                        }));
+                                    }
+                                }
+                            }
+                            UiCommand::CancelPhoneSync => {
+                                let prog = phone_sync.cancel(&ws_cmd_tx);
+                                emit(WorkerEvent::StatusBanner(prog.status.clone()));
+                                emit(WorkerEvent::PhoneSyncUpdated(prog));
+                            }
+                            UiCommand::Logout => {
+                                ws_rx = None;
+                                cursor_rx = None;
+                                file_done_tx = None;
+                                ws_cmd_tx = None;
+                                secure_store::delete_session_secure(&data_dir);
+                                session = Session::new().expect("reset session");
+                                emit(WorkerEvent::LoggedOut);
+                            }
+                        }
+                    }
+
+                    Some(update) = async {
+                        match cursor_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        ws_cursors.insert((update.cmd, update.sub_cmd), update.last_action_id);
+                        if let Ok(serialized) = history::serialize_cursors(&ws_cursors) {
+                            let _ = store.set_kv(KV_WS_CURSORS, &serialized);
+                        }
+                    }
+
+                    Some(job) = dl_done_rx.recv() => {
+                        in_flight_downloads.remove(&job.msg_id);
+                        let now = chrono::Utc::now().timestamp_millis();
+                        let thumb_hash = job
+                            .thumb_webp
+                            .as_ref()
+                            .and_then(|wb| cache.put_thumb_bytes(wb).ok());
+
+                        if job.thumb_only {
+                            if let Some(ref th) = thumb_hash {
+                                let _ = store.attach_thumb_only(&job.msg_id, th);
+                            }
+                        } else if let Some(ref raw_bytes) = job.raw_bytes {
+                            if let Ok(media_hash) = cache.put_bytes(raw_bytes) {
+                                let _ = store.attach_media_to_message(
+                                    &job.msg_id,
+                                    &media_hash,
+                                    thumb_hash.as_deref(),
+                                );
+                                let _ = store.record_media_blob(&MediaBlobMeta {
+                                    blake3_hash: media_hash,
+                                    orig_filename: job.filename.clone(),
+                                    mime_type: guess_mime(&job.filename).into(),
+                                    size_bytes: raw_bytes.len() as i64,
+                                    remote_key: None,
+                                    tier: "cold".into(),
+                                    created_ts_ms: now,
+                                    thumb_hash: thumb_hash.clone(),
+                                    vault_status: "pending".into(),
+                                    source_url: Some(job.media_url),
+                                    retry_count: 0,
+                                });
+                            }
+                        }
+
+                        if let (Some(th), Some(wb)) = (thumb_hash, job.thumb_webp) {
+                            if let Ok((w, h, rgba)) = decode_rgba(&wb) {
+                                emit(WorkerEvent::ThumbnailDecoded {
+                                    thumb_hash: th,
+                                    width: w,
+                                    height: h,
+                                    rgba,
+                                });
+                            }
+                        }
+                        if active_thread.as_deref() == Some(job.thread_id.as_str()) {
+                            if let Ok(list) = store.get_messages(&job.thread_id, active_limit) {
+                                emit(WorkerEvent::MessagesLoaded {
+                                    thread_id: job.thread_id.clone(),
+                                    messages: list,
+                                });
+                            }
+                            if let Ok(items) = store.list_thread_media(&job.thread_id, 120) {
+                                emit(WorkerEvent::ThreadMediaLoaded {
+                                    thread_id: job.thread_id,
+                                    items,
+                                });
+                            }
+                        }
+                        emit_stats(&store, &cache, &emit);
+                    }
+
+                    Some(ev) = async {
+                        match ws_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        // Intercept real-time typing notifications (`cmd 601/602/603`)
+                        let typing_evs = chat::extract_typing_events(ev.cmd, &ev.payload);
+                        if !typing_evs.is_empty() {
+                            let own_uid = session.own_uid();
+                            let thread_names: HashMap<String, String> = store
+                                .list_threads(300)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|t| (t.id, t.name))
+                                .collect();
+                            for te in typing_evs {
+                                if !te.uid.is_empty() && te.uid == own_uid {
+                                    continue;
+                                }
+                                let sender_name = thread_names
+                                    .get(&te.uid)
+                                    .or_else(|| thread_names.get(&te.thread_id))
+                                    .cloned()
+                                    .unwrap_or_else(|| "Đối phương".into());
+                                emit(WorkerEvent::TypingUpdated {
+                                    thread_id: te.thread_id,
+                                    sender_name,
+                                    is_typing: te.is_typing,
+                                });
+                            }
+                        }
+
+                        // Intercept Phone Sync V2 control events (`cmd 601/603 transfer_sync2` & `cmd 590` ACK)
+                        if ev.cmd == zalo_proto::socket::CMD_FILE_DONE
+                            || ev.cmd == zalo_proto::socket::CMD_CTRL_PULL_CTRL
+                            || ev.cmd == zalo_proto::sync_v2::CMD_SYNC_REQUEST
+                        {
+                            let (prog_opt, synced_new) = phone_sync
+                                .handle_ws_event(&ev, &session, &store, &ws_cmd_tx)
+                                .await;
+                            if let Some(prog) = prog_opt {
+                                emit(WorkerEvent::PhoneSyncUpdated(prog));
+                            }
+                            if synced_new > 0 {
+                                if let Ok(threads) = store.list_threads(300) {
+                                    emit(WorkerEvent::ThreadsLoaded(threads));
+                                }
+                                if let Some(ref tid) = active_thread {
+                                    if let Ok(list) = store.get_messages(tid, active_limit) {
+                                        emit(WorkerEvent::MessagesLoaded {
+                                            thread_id: tid.clone(),
+                                            messages: list,
+                                        });
+                                    }
+                                }
+                                emit_stats(&store, &cache, &emit);
+                            }
+                        }
+
+                        let own_uid = session.own_uid();
+                        let msgs = chat::extract_ws_messages(&ev, &own_uid);
+                        let mut changed = false;
+                        let mut latest_notify: Option<(String, String, String)> = None;
+
+                        for m in msgs {
+                            let is_group = m.is_group;
+                            let is_live_push = ev.cmd == socket::CMD_PUSH_MSG_1_1
+                                || ev.cmd == socket::CMD_PUSH_MSG_GROUP;
+                            let inc_unread = is_live_push
+                                && !m.is_self
+                                && active_thread.as_deref() != Some(m.thread_id.as_str());
+                            let rec = chat_msg_to_record(m);
+                            if store
+                                .insert_message_with_options(&rec, is_group, inc_unread)
+                                .unwrap_or(false)
+                            {
+                                changed = true;
+                                if config.cache.auto_download_images
+                                    && (rec.media_url.is_some() || rec.media_thumb_url.is_some())
+                                {
+                                    maybe_schedule_download(
+                                        &session,
+                                        &config,
+                                        &rec,
+                                        &mut in_flight_downloads,
+                                        &dl_sem,
+                                        &dl_done_tx,
+                                    );
+                                }
+                                if is_live_push && !rec.is_self {
+                                    latest_notify = Some((
+                                        rec.sender_name.clone(),
+                                        rec.content.clone(),
+                                        rec.thread_id.clone(),
+                                    ));
+                                }
+                            }
+                        }
+
+                        if changed {
+                            if let Ok(threads) = store.list_threads(300) {
+                                emit(WorkerEvent::ThreadsLoaded(threads));
+                            }
+                            if let Some(ref tid) = active_thread {
+                                if let Ok(list) = store.get_messages(tid, active_limit) {
+                                    emit(WorkerEvent::MessagesLoaded {
+                                        thread_id: tid.clone(),
+                                        messages: list,
+                                    });
+                                }
+                            }
+                            emit_stats(&store, &cache, &emit);
+                            if let Some((title, body, thread_id)) = latest_notify {
+                                let is_muted = store.is_thread_muted(&thread_id).unwrap_or(false);
+                                if !is_muted {
+                                    let total_unread = store.total_unread_count().unwrap_or(0);
+                                    emit(WorkerEvent::IncomingNotification {
+                                        title,
+                                        body,
+                                        thread_id,
+                                        total_unread,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    _ = archive_ticker.tick() => {
+                        // Periodic background auto-update check every 2 hours
+                        if config.desktop.auto_check_updates
+                            && !config.desktop.update_manifest_url.trim().is_empty()
+                            && last_update_check.elapsed() >= Duration::from_secs(7200)
+                        {
+                            last_update_check = Instant::now();
+                            let url = config.desktop.update_manifest_url.clone();
+                            let auto_install = config.desktop.auto_install_updates;
+                            let tx_clone = evt_tx.clone();
+                            let cmd_clone = cmd_tx_self.clone();
+                            let ctx_clone = repaint_ctx.clone();
+                            tokio::spawn(async move {
+                                let res = updater::check_for_update(&url)
+                                    .await
+                                    .map_err(|e| e.to_string());
+                                if let Ok(Some(ref info)) = res {
+                                    if auto_install {
+                                        let _ = cmd_clone.send(UiCommand::InstallUpdate(info.clone()));
+                                    }
+                                }
+                                let _ = tx_clone.send(WorkerEvent::UpdateCheckResult(res));
+                                ctx_clone.request_repaint();
+                            });
+                        }
+
+                        let Some(key) = vault_key.clone() else {
+                            continue;
+                        };
+                        let sync_interval = config.sync.auto_sync_interval_secs;
+                        if sync_interval > 0
+                            && last_auto_sync.elapsed() >= Duration::from_secs(sync_interval)
+                        {
+                            last_auto_sync = Instant::now();
+                            match run_full_vault_sync(&data_dir, &config, key, &store, &cache).await
+                            {
+                                Ok((pushed, pulled, media_archived)) => {
+                                    let now_ms = chrono::Utc::now().timestamp_millis();
+                                    emit(WorkerEvent::AutoSyncCompleted {
+                                        pushed,
+                                        pulled,
+                                        media_archived,
+                                        ts_ms: now_ms,
+                                    });
+                                    if pulled > 0 {
+                                        if let Ok(threads) = store.list_threads(300) {
+                                            emit(WorkerEvent::ThreadsLoaded(threads));
+                                        }
+                                        if let Some(ref tid) = active_thread {
+                                            if let Ok(list) = store.get_messages(tid, active_limit) {
+                                                emit(WorkerEvent::MessagesLoaded {
+                                                    thread_id: tid.clone(),
+                                                    messages: list,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if pushed > 0 || pulled > 0 || media_archived > 0 {
+                                        tracing::info!(
+                                            "Auto-Sync E2EE: pushed={pushed}, pulled={pulled}, media={media_archived}"
+                                        );
+                                        emit_stats(&store, &cache, &emit);
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!("Periodic E2EE auto-sync failed: {e}");
+                                }
+                            }
+                        } else if config.sync.auto_archive_media {
+                            if let Ok(n) =
+                                run_media_archive_drain(&data_dir, &config, key, &store, &cache)
+                                    .await
+                            {
+                                if n > 0 {
+                                    tracing::info!(
+                                        "Background Vault Archiver uploaded {n} E2EE blobs"
+                                    );
+                                    emit_stats(&store, &cache, &emit);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    });
+
+    WorkerHandle { cmd_tx, evt_rx }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_api_error<F: Fn(WorkerEvent)>(
+    context: &str,
+    err: &anyhow::Error,
+    ws_rx: &mut Option<tokio_mpsc::UnboundedReceiver<zalo_proto::WsEvent>>,
+    cursor_rx: &mut Option<tokio_mpsc::UnboundedReceiver<zalo_proto::CursorUpdate>>,
+    file_done_tx: &mut Option<broadcast::Sender<FileDoneEvent>>,
+    ws_cmd_tx: &mut Option<tokio_mpsc::UnboundedSender<WsClientCmd>>,
+    emit: &F,
+) {
+    if let Some(code) = zalo_session::auth_error_code(err) {
+        // Stop background WS reconnect loop immediately once Zalo confirms session expiry.
+        *ws_rx = None;
+        *cursor_rx = None;
+        *file_done_tx = None;
+        *ws_cmd_tx = None;
+        emit(WorkerEvent::WsStatus(LinkStatus::AuthRejected { code }));
+        emit(WorkerEvent::Error(format!(
+            "{context}: Phiên Zalo đã hết hạn hoặc bị đăng nhập ở nơi khác đá ra (mã {code}). Hãy bấm 'Đăng nhập lại bằng QR'."
+        )));
+    } else {
+        emit(WorkerEvent::Error(format!("{context}: {err}")));
+    }
+}
+
+fn start_ws_session(
+    session: Session,
+    cursors: WsCursorMap,
+    evt_tx: std_mpsc::Sender<WorkerEvent>,
+    repaint_ctx: egui::Context,
+) -> (
+    tokio_mpsc::UnboundedReceiver<zalo_proto::WsEvent>,
+    tokio_mpsc::UnboundedReceiver<zalo_proto::CursorUpdate>,
+    broadcast::Sender<FileDoneEvent>,
+    tokio_mpsc::UnboundedSender<WsClientCmd>,
+) {
+    let handle = socket::spawn_with_cursors(session, cursors);
+    let mut st_rx = handle.status_rx;
+    tokio::spawn(async move {
+        while st_rx.changed().await.is_ok() {
+            let st = st_rx.borrow().clone();
+            let _ = evt_tx.send(WorkerEvent::WsStatus(st));
+            repaint_ctx.request_repaint();
+        }
+    });
+    (handle.event_rx, handle.cursor_rx, handle.file_done_tx, handle.cmd_tx)
+}
+
+async fn sync_directory<F: Fn(WorkerEvent)>(session: &Session, store: &MessageStore, emit: &F) {
+    emit(WorkerEvent::StatusBanner(
+        "Đang đồng bộ danh bạ bạn bè, danh sách nhóm (getAllGroups + getGroupInfo)...".into(),
+    ));
+    let mut friend_count = 0usize;
+    let mut group_total = 0usize;
+    let mut group_updated = 0usize;
+
+    let mut sync_errors: Vec<String> = Vec::new();
+    let mut auth_rejected_code: Option<i64> = None;
+    match chat::get_friends(session).await {
+        Ok(friends) => {
+            friend_count = friends.len();
+            for f in friends {
+                let _ = store.upsert_thread(&ThreadRecord {
+                    id: f.id,
+                    name: f.name,
+                    avatar: f.avatar,
+                    is_group: f.is_group,
+                    last_preview: f.last_preview,
+                    last_ts_ms: f.last_ts_ms,
+                    unread_count: 0,
+                    meta_version: f.meta_version,
+                    is_pinned: false,
+                    is_muted: false,
+                });
+            }
+        }
+        Err(e) => {
+            tracing::warn!("Friend sync error: {e}");
+            if let Some(code) = zalo_session::auth_error_code(&e) {
+                auth_rejected_code = Some(code);
+            }
+            sync_errors.push(format!("Bạn bè: {e}"));
+        }
+    }
+
+    let known_versions: HashMap<String, String> = store.get_group_versions().unwrap_or_default();
+    match group::sync_changed_groups(session, &known_versions).await {
+        Ok((total, updated)) => {
+            group_total = total;
+            group_updated = updated.len();
+            for g in updated {
+                let t = g.into_thread_info();
+                let _ = store.upsert_thread(&ThreadRecord {
+                    id: t.id,
+                    name: t.name,
+                    avatar: t.avatar,
+                    is_group: true,
+                    last_preview: t.last_preview,
+                    last_ts_ms: t.last_ts_ms,
+                    unread_count: 0,
+                    meta_version: t.meta_version,
+                    is_pinned: false,
+                    is_muted: false,
+                });
+            }
+        }
+        Err(e) => {
+            tracing::warn!("Group sync error: {e}");
+            if let Some(code) = zalo_session::auth_error_code(&e) {
+                auth_rejected_code = Some(code);
+            }
+            sync_errors.push(format!("Nhóm: {e}"));
+        }
+    }
+
+    // Best-effort recent conversations merge (soft fallback)
+    if let Ok(recent) = history::get_recent_conversations(session).await {
+        for r in recent {
+            let _ = store.upsert_thread(&ThreadRecord {
+                id: r.id,
+                name: r.name,
+                avatar: r.avatar,
+                is_group: r.is_group,
+                last_preview: r.last_preview,
+                last_ts_ms: r.last_ts_ms,
+                unread_count: 0,
+                meta_version: r.meta_version,
+                is_pinned: false,
+                is_muted: false,
+            });
+        }
+    }
+
+    // Preload latest messages across up to 75 active 1-1 & group threads (`get-last-msgs`)
+    let mut preloaded_count = 0usize;
+    if let Ok(all_threads) = store.list_threads(75) {
+        let pairs: Vec<(String, bool)> = all_threads
+            .iter()
+            .map(|t| (t.id.clone(), t.is_group))
+            .collect();
+        if let Ok(last_msgs) = history::preload_last_messages(session, &pairs).await {
+            for m in last_msgs {
+                let is_grp = m.is_group;
+                let rec = chat_msg_to_record(m);
+                if store
+                    .insert_message_with_options(&rec, is_grp, false)
+                    .unwrap_or(false)
+                {
+                    preloaded_count += 1;
+                }
+            }
+        }
+    }
+
+    if let Ok(threads) = store.list_threads(300) {
+        emit(WorkerEvent::ThreadsLoaded(threads));
+    }
+    if let Some(code) = auth_rejected_code {
+        emit(WorkerEvent::WsStatus(LinkStatus::AuthRejected { code }));
+    }
+    if !sync_errors.is_empty() {
+        emit(WorkerEvent::Error(format!(
+            "Đồng bộ có cảnh báo ({}): {}",
+            format_args!("{friend_count} bạn, {group_total} nhóm"),
+            sync_errors.join(" | ")
+        )));
+    } else {
+        emit(WorkerEvent::StatusBanner(format!(
+            "Đã đồng bộ {friend_count} bạn bè, {group_total} nhóm (cập nhật {group_updated}) & nạp {preloaded_count} tin gần nhất."
+        )));
+    }
+}
+
+fn maybe_schedule_download(
+    session: &Session,
+    config: &AppConfig,
+    msg: &MessageRecord,
+    in_flight: &mut HashSet<String>,
+    sem: &Arc<Semaphore>,
+    tx: &tokio_mpsc::UnboundedSender<DownloadedMediaJob>,
+) {
+    if in_flight.contains(&msg.msg_id) {
+        return;
+    }
+
+    let is_image = matches!(msg.msg_type.as_str(), "chat.photo" | "chat.gif" | "chat.doodle")
+        || msg.msg_type.contains("photo");
+    let is_video = msg.msg_type == "chat.video.msg" || msg.msg_type.contains("video");
+    let is_sticker = msg.msg_type == "chat.sticker";
+    let is_file = msg.msg_type == "share.file"
+        || msg.msg_type.contains("file")
+        || msg.msg_type == "chat.voice";
+
+    // Case 1: Video -> download ONLY lightweight thumbnail in background (don't auto-fetch 50MB MP4!)
+    if is_video {
+        if msg.thumb_hash.is_some() {
+            return;
+        }
+        let Some(thumb_url) = msg.media_thumb_url.clone() else {
+            return;
+        };
+        in_flight.insert(msg.msg_id.clone());
+        let sess = session.clone();
+        let sem = Arc::clone(sem);
+        let tx = tx.clone();
+        let msg_id = msg.msg_id.clone();
+        let thread_id = msg.thread_id.clone();
+        let thumb_px = config.cache.thumb_max_px;
+        let thumb_q = config.cache.thumb_webp_quality;
+        tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else { return };
+            let Ok(raw) = sess.download_trusted_bytes(&thumb_url, 2 * 1024 * 1024).await else {
+                return;
+            };
+            let thumb_webp = tokio::task::spawn_blocking(move || {
+                generate_webp_thumbnail(&raw, thumb_px, thumb_q)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|g| g.webp_bytes);
+            if thumb_webp.is_some() {
+                let _ = tx.send(DownloadedMediaJob {
+                    msg_id,
+                    thread_id,
+                    media_url: thumb_url,
+                    thumb_only: true,
+                    filename: "video_thumb.webp".into(),
+                    raw_bytes: None,
+                    thumb_webp,
+                });
+            }
+        });
+        return;
+    }
+
+    // Case 2: Real Zalo Sticker (`sticker://{sid}/{cid}`) -> fetch direct Zalo WebP/GIF CDN first
+    if is_sticker {
+        if msg.thumb_hash.is_some() {
+            return;
+        }
+        let Some(ref raw_url) = msg.media_url else {
+            return;
+        };
+        let Some(rest) = raw_url.strip_prefix("sticker://") else {
+            return;
+        };
+        let Some(sid) = rest.split('/').next().and_then(|s| s.parse::<i64>().ok()) else {
+            return;
+        };
+        in_flight.insert(msg.msg_id.clone());
+        let sess = session.clone();
+        let sem = Arc::clone(sem);
+        let tx = tx.clone();
+        let msg_id = msg.msg_id.clone();
+        let thread_id = msg.thread_id.clone();
+        tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else { return };
+            let cdn_url = chat::sticker_cdn_url(sid);
+            let (final_url, raw) = match sess.download_trusted_bytes(&cdn_url, 2 * 1024 * 1024).await {
+                Ok(b) if !b.is_empty() => (cdn_url, b),
+                _ => {
+                    let Ok(detail) = chat::fetch_sticker_detail(&sess, sid).await else {
+                        return;
+                    };
+                    let Ok(b) = sess.download_trusted_bytes(&detail.url, 2 * 1024 * 1024).await else {
+                        return;
+                    };
+                    (detail.url, b)
+                }
+            };
+            let thumb_webp = tokio::task::spawn_blocking(move || {
+                generate_webp_thumbnail(&raw, 160, 85.0)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|g| g.webp_bytes);
+            if thumb_webp.is_some() {
+                let _ = tx.send(DownloadedMediaJob {
+                    msg_id,
+                    thread_id,
+                    media_url: final_url,
+                    thumb_only: true,
+                    filename: format!("sticker_{sid}.webp"),
+                    raw_bytes: None,
+                    thumb_webp,
+                });
+            }
+        });
+        return;
+    }
+
+    // Case 3: Photos & Files -> download original up to auto_download_max_mb + generate WebP thumb
+    // For photos, automatically fall back to `media_thumb_url` if `media_url` (`hd`) fails or is absent.
+    if !is_image && !is_file {
+        return;
+    }
+    if msg.media_hash.is_some() && (!is_image || msg.thumb_hash.is_some()) {
+        return;
+    }
+    let primary_url = msg.media_url.clone();
+    let fallback_thumb_url = msg.media_thumb_url.clone();
+    if primary_url.is_none() && (!is_image || fallback_thumb_url.is_none()) {
+        return;
+    }
+    in_flight.insert(msg.msg_id.clone());
+
+    let sess = session.clone();
+    let max_bytes = config.max_download_bytes();
+    let thumb_px = config.cache.thumb_max_px;
+    let thumb_q = config.cache.thumb_webp_quality;
+    let sem = Arc::clone(sem);
+    let tx = tx.clone();
+    let msg_id = msg.msg_id.clone();
+    let thread_id = msg.thread_id.clone();
+    let filename = msg
+        .media_filename
+        .clone()
+        .unwrap_or_else(|| if is_image { "photo.jpg".into() } else { "attachment.bin".into() });
+
+    tokio::spawn(async move {
+        let Ok(_permit) = sem.acquire_owned().await else {
+            return;
+        };
+        if let Some(ref url) = primary_url {
+            if let Ok(raw_bytes) = sess.download_trusted_bytes(url, max_bytes).await {
+                let thumb_webp = if is_image {
+                    let cloned = raw_bytes.clone();
+                    tokio::task::spawn_blocking(move || {
+                        generate_webp_thumbnail(&cloned, thumb_px, thumb_q)
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|g| g.webp_bytes)
+                } else {
+                    None
+                };
+                let _ = tx.send(DownloadedMediaJob {
+                    msg_id,
+                    thread_id,
+                    media_url: url.clone(),
+                    thumb_only: false,
+                    filename,
+                    raw_bytes: Some(raw_bytes),
+                    thumb_webp,
+                });
+                return;
+            }
+        }
+        // Fallback for photos when HD URL expired or exceeded limit: fetch lightweight Zalo thumb!
+        if is_image {
+            if let Some(turl) = fallback_thumb_url {
+                if let Ok(raw_thumb) = sess.download_trusted_bytes(&turl, 4 * 1024 * 1024).await {
+                    let cloned = raw_thumb.clone();
+                    let thumb_webp = tokio::task::spawn_blocking(move || {
+                        generate_webp_thumbnail(&cloned, thumb_px, thumb_q)
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|g| g.webp_bytes);
+                    let _ = tx.send(DownloadedMediaJob {
+                        msg_id,
+                        thread_id,
+                        media_url: turl,
+                        thumb_only: true,
+                        filename,
+                        raw_bytes: None,
+                        thumb_webp,
+                    });
+                }
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_original_bytes(
+    cache: &LruMediaCache,
+    data_dir: &Path,
+    config: &AppConfig,
+    session: &Session,
+    vault_key: Option<VaultKey>,
+    media_hash: Option<&str>,
+    fallback_url: Option<&str>,
+    max_download_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some(h) = media_hash {
+        if let Ok(Some(local)) = cache.get_bytes(h) {
+            return Ok(local);
+        }
+        if let Some(key) = vault_key {
+            if let Ok(Some(remote)) = fetch_vault_original(data_dir, config, key, h).await {
+                let _ = cache.put_bytes(&remote);
+                return Ok(remote);
+            }
+        }
+    }
+    if let Some(url) = fallback_url {
+        let bytes = session
+            .download_trusted_bytes(url, max_download_bytes)
+            .await?;
+        let _ = cache.put_bytes(&bytes);
+        return Ok(bytes);
+    }
+    anyhow::bail!("Không tìm thấy dữ liệu trong cache cục bộ, E2EE Vault hoặc link Zalo")
+}
+
+fn build_vault_stores(
+    data_dir: &Path,
+    config: &AppConfig,
+) -> anyhow::Result<(AnyBlobStore, AnyBlobStore)> {
+    match config.sync.effective_backend() {
+        StorageBackend::S3 => {
+            if let (Some(h_cfg), Some(c_cfg)) = (
+                config.sync.hot_s3.to_s3_config(),
+                config.sync.cold_s3.to_s3_config(),
+            ) {
+                return Ok((
+                    AnyBlobStore::S3(S3CompatibleStore::new(h_cfg)?),
+                    AnyBlobStore::S3(S3CompatibleStore::new(c_cfg)?),
+                ));
+            }
+            anyhow::bail!("Thiếu cấu hình S3 Hot/Cold trong Cài đặt")
+        }
+        StorageBackend::OneDrive => {
+            let od_cfg = config
+                .sync
+                .onedrive
+                .to_onedrive_config()
+                .ok_or_else(|| anyhow::anyhow!("Chưa đăng nhập OneDrive trong Cài đặt"))?;
+            let store = AnyBlobStore::OneDrive(OneDriveBlobStore::new(od_cfg)?);
+            Ok((store.clone(), store))
+        }
+        StorageBackend::GoogleDrive => {
+            let gd_cfg = config
+                .sync
+                .gdrive
+                .to_gdrive_config()
+                .ok_or_else(|| anyhow::anyhow!("Chưa đăng nhập Google Drive trong Cài đặt"))?;
+            let store = AnyBlobStore::GoogleDrive(GoogleDriveBlobStore::new(gd_cfg)?);
+            Ok((store.clone(), store))
+        }
+        StorageBackend::Local => Ok((
+            AnyBlobStore::Local(LocalDirBlobStore::new(data_dir.join("vault_hot"))?),
+            AnyBlobStore::Local(LocalDirBlobStore::new(data_dir.join("vault_cold"))?),
+        )),
+    }
+}
+
+async fn run_media_archive_drain(
+    data_dir: &Path,
+    config: &AppConfig,
+    key: VaultKey,
+    store: &MessageStore,
+    cache: &LruMediaCache,
+) -> anyhow::Result<usize> {
+    let (hot, cold) = build_vault_stores(data_dir, config)?;
+    let engine = SyncEngine::new(key, hot, cold);
+    engine.drain_pending_media_archive(store, cache, 10).await
+}
+
+async fn run_full_vault_sync(
+    data_dir: &Path,
+    config: &AppConfig,
+    key: VaultKey,
+    store: &MessageStore,
+    cache: &LruMediaCache,
+) -> anyhow::Result<(usize, usize, usize)> {
+    let (hot, cold) = build_vault_stores(data_dir, config)?;
+    let engine = SyncEngine::new(key, hot, cold);
+    let pushed = engine.push_pending_messages(store).await?;
+    let pulled = engine.pull_remote_messages(store).await?;
+    let archived = engine.drain_pending_media_archive(store, cache, 25).await?;
+    Ok((pushed, pulled, archived))
+}
+
+async fn fetch_vault_thumb(
+    data_dir: &Path,
+    config: &AppConfig,
+    key: VaultKey,
+    thumb_hash: &str,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let (hot, cold) = build_vault_stores(data_dir, config)?;
+    let engine = SyncEngine::new(key, hot, cold);
+    engine.fetch_thumbnail_blob(thumb_hash).await
+}
+
+async fn fetch_vault_original(
+    data_dir: &Path,
+    config: &AppConfig,
+    key: VaultKey,
+    media_hash: &str,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let (hot, cold) = build_vault_stores(data_dir, config)?;
+    let engine = SyncEngine::new(key, hot, cold);
+    engine.fetch_media_blob(media_hash).await
+}
+
+fn format_quota_label(account: &str, used_bytes: u64, total_bytes: u64) -> String {
+    if total_bytes == 0 {
+        return account.to_string();
+    }
+    let used_gb = used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let total_gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if total_gb >= 1024.0 {
+        format!("{account} ({used_gb:.1} GB / {:.2} TB)", total_gb / 1024.0)
+    } else {
+        format!("{account} ({used_gb:.1} GB / {total_gb:.0} GB)")
+    }
+}
+
+fn open_url_in_browser(url: &str) -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let target: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+        // SAFETY: Valid null-terminated UTF-16 pointers passed to Win32 ShellExecuteW.
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) <= 32 {
+            anyhow::bail!("Không mở được trình duyệt mặc định (mã ShellExecuteW={})", res as isize);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn()?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn()?;
+    }
+    Ok(())
+}
+
+fn chat_msg_to_record(m: zalo_proto::ChatMessage) -> MessageRecord {
+    MessageRecord {
+        msg_id: m.msg_id,
+        cli_msg_id: m.cli_msg_id,
+        thread_id: m.thread_id,
+        sender_id: m.sender_id,
+        sender_name: m.sender_name,
+        is_self: m.is_self,
+        content: m.content,
+        msg_type: m.msg_type,
+        media_hash: None,
+        media_url: m.media_url,
+        media_thumb_url: m.media_thumb_url,
+        thumb_hash: None,
+        media_filename: m.media_filename,
+        media_size_bytes: m.media_size_bytes,
+        reactions_json: None,
+        is_recalled: false,
+        ts_ms: m.ts_ms,
+        synced_remote: false,
+    }
+}
+
+fn refresh_active_ui<F: Fn(WorkerEvent)>(
+    store: &MessageStore,
+    cache: &LruMediaCache,
+    thread_id: &str,
+    limit: usize,
+    emit: &F,
+) {
+    if let Ok(msgs) = store.get_messages(thread_id, limit) {
+        emit(WorkerEvent::MessagesLoaded {
+            thread_id: thread_id.to_string(),
+            messages: msgs,
+        });
+    }
+    if let Ok(items) = store.list_thread_media(thread_id, 120) {
+        emit(WorkerEvent::ThreadMediaLoaded {
+            thread_id: thread_id.to_string(),
+            items,
+        });
+    }
+    if let Ok(threads) = store.list_threads(300) {
+        emit(WorkerEvent::ThreadsLoaded(threads));
+    }
+    emit_stats(store, cache, emit);
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if cleaned.trim().is_empty() {
+        "attachment.bin".into()
+    } else {
+        cleaned
+    }
+}
+
+fn open_path_with_os(path: &Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &path.to_string_lossy()])
+            .spawn()?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(path).spawn()?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(path).spawn()?;
+    }
+    Ok(())
+}
+
+fn emit_stats<F: Fn(WorkerEvent)>(store: &MessageStore, cache: &LruMediaCache, emit: &F) {
+    if let (Ok(st), Ok(cs)) = (store.stats(), cache.stats()) {
+        emit(WorkerEvent::StatsUpdated {
+            store: st,
+            cache: cs,
+        });
+    }
+}
+
+fn guess_mime(filename: &str) -> &'static str {
+    match filename
+        .rsplit('.')
+        .next()
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("mp4") => "video/mp4",
+        Some("pdf") => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}

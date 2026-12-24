@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-workspace:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (0 warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test --workspace
+      - name: Verify iOS FFI core cleanliness
+        run: cargo check -p zalo-ffi
+
+  linux-headless:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy headless crates (0 warnings)
+        run: cargo clippy -p zalo-proto -p zalo-store -p zalo-sync -p zalo-ffi -p zalo-daemon --all-targets -- -D warnings
+      - name: Test headless crates
+        run: cargo test -p zalo-proto -p zalo-store -p zalo-sync -p zalo-ffi -p zalo-daemon
+      - name: Build release Linux daemon
+        run: cargo build --release -p zalo-daemon

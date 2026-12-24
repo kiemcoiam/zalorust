@@ -1,0 +1,15 @@
+[package]
+name = "zalo-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform-agnostic core facade ready for UniFFI / SwiftUI iOS client bindings"
+
+[lib]
+crate-type = ["lib", "staticlib"]
+
+[dependencies]
+anyhow.workspace = true
+zalo-proto = { path = "../zalo-proto" }
+zalo-store = { path = "../zalo-store" }
+zalo-sync = { path = "../zalo-sync" }

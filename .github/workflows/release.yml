@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.2.0)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $raw = "${{ github.event.inputs.version }}"
+          if ([string]::IsNullOrWhiteSpace($raw)) { $raw = "${{ github.ref_name }}" }
+          $clean = $raw.TrimStart('v')
+          echo "version=$clean" >> $env:GITHUB_OUTPUT
+      - name: Verify tests before release
+        run: cargo test --workspace
+      - name: Build Windows Release, Portable ZIP & Inno Setup Installer
+        shell: pwsh
+        run: .\packaging\windows\build-release.ps1 -Version "${{ steps.ver.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            dist/ZaloRust-Setup-*.exe
+            dist/ZaloRust-Portable-*.zip
+
+  build-linux-daemon:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Resolve version
+        id: ver
+        run: |
+          RAW="${{ github.event.inputs.version }}"
+          if [ -z "$RAW" ]; then RAW="${{ github.ref_name }}"; fi
+          echo "version=${RAW#v}" >> "$GITHUB_OUTPUT"
+      - name: Build Linux headless daemon
+        run: |
+          cargo test -p zalo-proto -p zalo-store -p zalo-sync -p zalo-ffi -p zalo-daemon
+          cargo build --release -p zalo-daemon
+          strip target/release/zalorust-daemon
+          mkdir -p dist
+          tar -czf "dist/zalorust-daemon-${{ steps.ver.outputs.version }}-x86_64-linux.tar.gz" -C target/release zalorust-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: dist/zalorust-daemon-*.tar.gz
+
+  publish-release:
+    needs: [build-windows, build-linux-daemon]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          cd release-files
+          sha256sum ZaloRust-* zalorust-daemon-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-files/ZaloRust-Setup-*.exe
+            release-files/ZaloRust-Portable-*.zip
+            release-files/zalorust-daemon-*.tar.gz
+            release-files/SHA256SUMS.txt

@@ -1,0 +1,69 @@
+services:
+  zalorust-daemon:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: zalorust-daemon:latest
+    container_name: zalorust-daemon
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      ZALORUST_DATA_DIR: /data
+      TZ: Asia/Ho_Chi_Minh
+    volumes:
+      - ./data:/data
+      # Bỏ comment dòng dưới khi cần chạy --import-media gom kho ảnh ZaloPC cũ (50-60GB)
+      # - /mnt/legacy-zalo:/import:ro
+    mem_limit: 128m
+    cpus: "0.50"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Kho S3 tự host trên VPS (Cold tier 60-500GB) — bật bằng:
+  #   docker compose --profile minio up -d
+  minio:
+    image: minio/minio:latest
+    container_name: zalorust-minio
+    profiles: ["minio"]
+    restart: unless-stopped
+    command: server /minio_data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-zalorustadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-ChangeMeStrongPassword123!}
+    volumes:
+      - ./minio_data:/minio_data
+    ports:
+      # Khuyến nghị chỉ bind localhost (127.0.0.1) rồi mở qua Cloudflare Tunnel hoặc Tailscale
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # Tự động tạo sẵn 2 bucket (zalorust-hot & zalorust-media) khi bật profile minio
+  minio-init:
+    image: minio/mc:latest
+    container_name: zalorust-minio-init
+    profiles: ["minio"]
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-zalorustadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-ChangeMeStrongPassword123!}
+      HOT_BUCKET: ${ZALORUST_HOT_S3_BUCKET:-zalorust-hot}
+      COLD_BUCKET: ${ZALORUST_COLD_S3_BUCKET:-zalorust-media}
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 \"$MINIO_ROOT_USER\" \"$MINIO_ROOT_PASSWORD\" &&
+      mc mb --ignore-existing \"local/$HOT_BUCKET\" &&
+      mc mb --ignore-existing \"local/$COLD_BUCKET\" &&
+      echo 'Buckets ready!'
+      "

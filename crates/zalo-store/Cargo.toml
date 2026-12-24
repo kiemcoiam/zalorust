@@ -1,0 +1,21 @@
+[package]
+name = "zalo-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local-first SQLite + Vietnamese FTS5 message database, WebP thumbnails, and bounded LRU BLAKE3 media cache"
+
+[features]
+default = []
+# Enable Google libwebp lossy encoding (~15-25KB crisp thumbnails) on Desktop/VPS.
+# Leave disabled for pure-Rust cross-compilation (e.g. iOS fallback).
+lossy-webp = ["dep:webp"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+blake3.workspace = true
+image.workspace = true
+webp = { version = "0.3", default-features = false, optional = true }

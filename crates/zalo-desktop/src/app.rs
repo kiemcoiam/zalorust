@@ -1,0 +1,6135 @@
+//! Modern Zalo PC-inspired native `egui` UI for ZaloRust.
+//!
+//! Features:
+//! - 3-column layout + collapsible Right Info Drawer (Thread Photos / Files / Links)
+//! - Right-click context menus (Copy, Reply/Quote, Open Link, Save/Open File, Pin, Mute, Mark Read)
+//! - Lightbox with Zoom (+/- & Ctrl+Scroll), Left/Right gallery navigation, Esc close, Copy to Clipboard
+//! - Clickable HTTP/HTTPS links, Quick Emoji picker, Ctrl+V image paste, multi-file picker & drag-drop
+//! - Keyboard shortcuts (Ctrl+K/Ctrl+F search, Esc), smart non-jumping scroll + "Tin mới nhất" button
+//! - Optimistic sending status (⏳ -> ✓), Light/Dark theme & Small/Medium/Large font scale in config.toml
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use chrono::{Datelike, Local, TimeZone};
+use egui::{
+    Align, Align2, Button, Color32, ColorImage, CornerRadius, CursorIcon, Frame, Id, Key, Layout,
+    Margin, OpenUrl, Pos2, Rect, RichText, Sense, Stroke, TextEdit, TextureHandle, TextureOptions,
+    Vec2,
+};
+use zalo_proto::{LinkStatus, PollInfo, QuoteRef, ZALO_REACTIONS};
+use zalo_store::{
+    decode_rgba, encode_png_from_rgba, fold_vietnamese, CacheStats, MessageRecord, StoreStats,
+    ThreadRecord,
+};
+
+use zalo_sync::OAuthProvider;
+
+use crate::config::{AppConfig, StorageBackend};
+use crate::emoji::{self, TextSegment};
+use crate::notify::DesktopNotifier;
+use crate::phone_sync::PhoneSyncProgress;
+use crate::theme::{self, Palette, ThemePreset};
+use crate::tray::TrayController;
+use crate::updater::{self, UpdateInfo};
+use crate::worker::{spawn_worker, StickerPreview, UiCommand, WorkerEvent, WorkerHandle};
+
+const MAX_UI_TEXTURES: usize = 64;
+const MAX_AVATAR_TEXTURES: usize = 128;
+
+const EMOJI_CAT_FACES: &[&str] = &[
+    "😀", "😃", "😄", "😁", "😆", "😅", "🤣", "😂", "🙂", "😊", "😇", "🥰", "😍", "🤩", "😘", "😋",
+    "😜", "🤪", "🤨", "🧐", "🤓", "😎", "🥳", "😏", "😒", "😞", "😔", "😟", "😕", "😢", "😭", "😤",
+    "😠", "😡", "🤬", "😱", "😨", "😰", "🤔", "🤭", "🤫", "🤐", "😴", "🤤", "😷", "🤒", "🤕", "🤗",
+];
+
+const EMOJI_CAT_GESTURES: &[&str] = &[
+    "👍", "👎", "👏", "🙌", "👐", "🤲", "🤝", "🙏", "✌️", "🤞", "🤟", "🤘", "👌", "🤏", "👈", "👉",
+    "👆", "👇", "☝️", "✋", "🤚", "🖐️", "🖖", "👋", "🤙", "💪", "✍️", "👀", "👁️", "🧠", "🫡", "🫶",
+];
+
+const EMOJI_CAT_HEARTS: &[&str] = &[
+    "❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "🤍", "🤎", "💔", "❣️", "💕", "💞", "💓", "💗", "💖",
+    "💘", "💝", "💟", "🔥", "✨", "🌟", "💫", "💥", "💯", "💢", "💤", "🎉", "🎊", "🎈", "🎁", "🏆",
+];
+
+const EMOJI_CAT_OBJECTS: &[&str] = &[
+    "☕", "🍵", "🍺", "🍻", "🥂", "🍷", "🎂", "🍰", "🍜", "🍕", "🍔", "🍟", "🌹", "🌸", "🌺", "🌻",
+    "☀️", "🌙", "⭐", "🌈", "☔", "⚡", "❄️", "🇻🇳", "✅", "❌", "⚠️", "📌", "📎", "📷", "🎬", "🎵",
+];
+
+const STICKER_QUICK_KEYWORDS: &[&str] = &[
+    "Củ hành",
+    "Xin chào",
+    "Haha",
+    "Cảm ơn",
+    "OK",
+    "Yêu",
+    "Buồn",
+    "Chúc mừng",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerTab {
+    Emoji,
+    Sticker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmojiCategory {
+    Faces,
+    Gestures,
+    Hearts,
+    Objects,
+}
+
+impl EmojiCategory {
+    fn emojis(self) -> &'static [&'static str] {
+        match self {
+            Self::Faces => EMOJI_CAT_FACES,
+            Self::Gestures => EMOJI_CAT_GESTURES,
+            Self::Hearts => EMOJI_CAT_HEARTS,
+            Self::Objects => EMOJI_CAT_OBJECTS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Chat,
+    VaultSettings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Appearance,
+    CloudVault,
+    PhoneSync,
+    Updates,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThreadFilter {
+    All,
+    Groups,
+    Unread,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InfoDrawerTab {
+    Photos,
+    Files,
+    Links,
+}
+
+struct PendingClipboardImage {
+    bytes: Vec<u8>,
+    filename: String,
+    width: u32,
+    height: u32,
+    preview_tex: Option<TextureHandle>,
+}
+
+#[derive(Debug, Clone)]
+struct LightboxEntry {
+    title: String,
+    media_hash: Option<String>,
+    fallback_url: Option<String>,
+}
+
+struct LightboxState {
+    gallery: Vec<LightboxEntry>,
+    index: usize,
+    zoom: f32,
+    texture: Option<TextureHandle>,
+    raw_rgba: Option<(u32, u32, Vec<u8>)>,
+}
+
+impl LightboxState {
+    fn current(&self) -> Option<&LightboxEntry> {
+        self.gallery.get(self.index)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingOutbound {
+    local_id: String,
+    thread_id: String,
+    content: String,
+    failed: bool,
+}
+
+#[derive(Default)]
+struct BubbleActions {
+    open_lightbox_key: Option<(Option<String>, Option<String>, String)>,
+    save_file_req: Option<(Option<String>, Option<String>, String)>,
+    open_file_req: Option<(Option<String>, Option<String>, String)>,
+    reply_quote: Option<QuoteRef>,
+    open_menu: Option<(MessageRecord, Pos2)>,
+    refresh_poll_id: Option<i64>,
+    vote_poll_req: Option<(i64, Vec<i64>)>,
+}
+
+/// Bounded LRU texture cache so GPU/RAM memory stays flat while scrolling image-heavy chats.
+struct LruTextureCache {
+    map: HashMap<String, TextureHandle>,
+    order: VecDeque<String>,
+    requested: HashSet<String>,
+    max_entries: usize,
+}
+
+impl LruTextureCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            requested: HashSet::new(),
+            max_entries,
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<&TextureHandle> {
+        if self.map.contains_key(key) {
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key.to_string());
+            return self.map.get(key);
+        }
+        None
+    }
+
+    fn peek(&self, key: &str) -> Option<&TextureHandle> {
+        self.map.get(key)
+    }
+
+    fn mark_requested(&mut self, key: &str) -> bool {
+        if self.map.contains_key(key) {
+            return false;
+        }
+        self.requested.insert(key.to_string())
+    }
+
+    fn insert(&mut self, key: String, tex: TextureHandle) {
+        self.requested.remove(&key);
+        if let Some(pos) = self.order.iter().position(|k| k == &key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, tex);
+        while self.map.len() > self.max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+    }
+}
+
+pub struct ZaloApp {
+    worker: WorkerHandle,
+    tray: Option<TrayController>,
+    notifier: DesktopNotifier,
+
+    tab: ActiveTab,
+    settings_tab: SettingsTab,
+    filter: ThreadFilter,
+    config: AppConfig,
+    applied_theme_key: Option<(ThemePreset, i32)>,
+    palette: Palette,
+
+    logged_in: bool,
+    display_name: String,
+    uid: String,
+    ws_status: LinkStatus,
+    status_banner: String,
+    error_banner: Option<String>,
+
+    // QR Login state
+    qr_matrix: Option<(usize, Vec<bool>)>,
+
+    // Chat state
+    threads: Vec<ThreadRecord>,
+    selected_thread: Option<String>,
+    messages: Vec<MessageRecord>,
+    thread_media: Vec<MessageRecord>,
+    composer: String,
+    search_query: String,
+    search_results: Vec<MessageRecord>,
+
+    // UX state: Drawer, Emoji/Sticker Popover, Context Menu, Reply, Edit, Polls, Smart Scroll
+    show_info_drawer: bool,
+    info_drawer_tab: InfoDrawerTab,
+    show_emoji_picker: bool,
+    emoji_picker_just_opened: bool,
+    emoji_btn_anchor: Option<Pos2>,
+    picker_tab: PickerTab,
+    emoji_category: EmojiCategory,
+    sticker_query: String,
+    sticker_results: Vec<StickerPreview>,
+    sticker_loading: bool,
+    sticker_initial_loaded: bool,
+    messages_limit: usize,
+    pending_reply: Option<QuoteRef>,
+    pending_edit: Option<MessageRecord>,
+    msg_menu: Option<(MessageRecord, String, bool, Pos2)>,
+    msg_menu_just_opened: bool,
+    pinned_banners: HashMap<String, (String, String)>,
+    pending_outbound: Vec<PendingOutbound>,
+    acked_sent_ids: HashSet<String>,
+    near_bottom: bool,
+    force_scroll_bottom: bool,
+
+    // Color Twemoji & Group Polls state
+    emoji_textures: HashMap<String, TextureHandle>,
+    emoji_requested: HashSet<String>,
+    polls: HashMap<i64, PollInfo>,
+    poll_requested: HashSet<i64>,
+    show_create_poll: bool,
+    poll_question: String,
+    poll_options: Vec<String>,
+    poll_allow_multi: bool,
+
+    // Media & Avatar caches
+    textures: LruTextureCache,
+    avatars: LruTextureCache,
+    pending_image: Option<PendingClipboardImage>,
+    prev_ctrl_v_down: bool,
+    lightbox: Option<LightboxState>,
+    forward_modal_msg: Option<MessageRecord>,
+    forward_search: String,
+
+    // Vault (Option 1A: passphrase kept in RAM only during unlock)
+    store_stats: StoreStats,
+    cache_stats: CacheStats,
+    vault_unlocked: bool,
+    vault_passphrase_input: String,
+    last_sync_summary: Option<String>,
+    cloud_status: String,
+
+    // Safe SHA-256 Auto-Update state
+    available_update: Option<UpdateInfo>,
+    update_banner_dismissed: bool,
+    force_exit_for_update: bool,
+    update_status: String,
+    update_busy: bool,
+
+    // Pure-Rust Phone Sync V2 (iOS / Mobile) state
+    phone_sync_progress: PhoneSyncProgress,
+    phone_sync_limit: usize,
+
+    // 2-way real-time Typing Indicator state
+    typing_peers: HashMap<String, (String, Instant)>,
+    last_typing_sent: Option<(String, Instant)>,
+}
+
+impl ZaloApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, data_dir: PathBuf) -> Self {
+        theme::install_vietnamese_fonts(&cc.egui_ctx);
+        let initial_preset = ThemePreset::BookSepia;
+        let palette = theme::apply_theme(&cc.egui_ctx, initial_preset, 1.0);
+        let tray = TrayController::try_init(cc, cc.egui_ctx.clone());
+        let worker = spawn_worker(data_dir, cc.egui_ctx.clone());
+
+        Self {
+            worker,
+            tray,
+            notifier: DesktopNotifier::default(),
+            tab: ActiveTab::Chat,
+            settings_tab: SettingsTab::Appearance,
+            filter: ThreadFilter::All,
+            config: AppConfig::default(),
+            applied_theme_key: Some((initial_preset, 100)),
+            palette,
+            logged_in: false,
+            display_name: String::new(),
+            uid: String::new(),
+            ws_status: LinkStatus::Connecting,
+            status_banner: "Sẵn sàng. Bấm 'Tạo mã QR đăng nhập' để kết nối Zalo.".into(),
+            error_banner: None,
+            qr_matrix: None,
+            threads: Vec::new(),
+            selected_thread: None,
+            messages: Vec::new(),
+            thread_media: Vec::new(),
+            composer: String::new(),
+            search_query: String::new(),
+            search_results: Vec::new(),
+            show_info_drawer: false,
+            info_drawer_tab: InfoDrawerTab::Photos,
+            show_emoji_picker: false,
+            emoji_picker_just_opened: false,
+            emoji_btn_anchor: None,
+            picker_tab: PickerTab::Emoji,
+            emoji_category: EmojiCategory::Faces,
+            sticker_query: String::new(),
+            sticker_results: Vec::new(),
+            sticker_loading: false,
+            sticker_initial_loaded: false,
+            messages_limit: 200,
+            pending_reply: None,
+            pending_edit: None,
+            msg_menu: None,
+            msg_menu_just_opened: false,
+            pinned_banners: HashMap::new(),
+            pending_outbound: Vec::new(),
+            acked_sent_ids: HashSet::new(),
+            near_bottom: true,
+            force_scroll_bottom: true,
+            emoji_textures: HashMap::new(),
+            emoji_requested: HashSet::new(),
+            polls: HashMap::new(),
+            poll_requested: HashSet::new(),
+            show_create_poll: false,
+            poll_question: String::new(),
+            poll_options: vec![String::new(), String::new()],
+            poll_allow_multi: true,
+            textures: LruTextureCache::new(MAX_UI_TEXTURES),
+            avatars: LruTextureCache::new(MAX_AVATAR_TEXTURES),
+            pending_image: None,
+            prev_ctrl_v_down: false,
+            lightbox: None,
+            forward_modal_msg: None,
+            forward_search: String::new(),
+            store_stats: StoreStats::default(),
+            cache_stats: CacheStats::default(),
+            vault_unlocked: false,
+            vault_passphrase_input: String::new(),
+            last_sync_summary: None,
+            cloud_status: String::new(),
+            available_update: None,
+            update_banner_dismissed: false,
+            force_exit_for_update: false,
+            update_status: format!("Phiên bản hiện tại: v{}", updater::CURRENT_VERSION),
+            update_busy: false,
+            phone_sync_progress: PhoneSyncProgress {
+                running: false,
+                progress: 0.0,
+                discovered_convs: 0,
+                imported_messages: 0,
+                status: "Sẵn sàng đồng bộ tin nhắn từ iPhone / điện thoại qua giao thức Sync V2 thuần Rust.".into(),
+            },
+            phone_sync_limit: 150,
+            typing_peers: HashMap::new(),
+            last_typing_sent: None,
+        }
+    }
+
+    fn current_theme_preset(&self) -> ThemePreset {
+        ThemePreset::from_config(
+            &self.config.desktop.theme_id,
+            self.config.desktop.dark_mode,
+        )
+    }
+
+    fn set_theme_preset(&mut self, ctx: &egui::Context, preset: ThemePreset) {
+        self.config.desktop.theme_id = preset.id().to_string();
+        self.config.desktop.dark_mode = preset.is_dark();
+        self.ensure_theme(ctx);
+    }
+
+    fn ensure_theme(&mut self, ctx: &egui::Context) {
+        let preset = self.current_theme_preset();
+        let key = (
+            preset,
+            (self.config.desktop.font_scale * 100.0).round() as i32,
+        );
+        if self.applied_theme_key != Some(key) {
+            self.palette = theme::apply_theme(ctx, preset, self.config.desktop.font_scale);
+            self.applied_theme_key = Some(key);
+        }
+    }
+
+    fn drain_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.worker.evt_rx.try_recv() {
+            match ev {
+                WorkerEvent::ConfigLoaded(cfg) => {
+                    self.config = *cfg;
+                    self.ensure_theme(ctx);
+                }
+                WorkerEvent::StatusBanner(s) => {
+                    self.status_banner = s;
+                    self.error_banner = None;
+                }
+                WorkerEvent::Error(e) => {
+                    self.error_banner = Some(e);
+                }
+                WorkerEvent::QrReady {
+                    width,
+                    modules,
+                    status_text,
+                } => {
+                    self.qr_matrix = Some((width, modules));
+                    self.status_banner = status_text;
+                    self.error_banner = None;
+                }
+                WorkerEvent::LoggedIn { display_name, uid } => {
+                    self.logged_in = true;
+                    self.display_name = display_name;
+                    self.uid = uid;
+                    self.qr_matrix = None;
+                    self.status_banner = "Đã đăng nhập Zalo (phiên được bảo vệ bằng DPAPI).".into();
+                }
+                WorkerEvent::LoggedOut => {
+                    self.logged_in = false;
+                    self.display_name.clear();
+                    self.uid.clear();
+                    self.qr_matrix = None;
+                    self.selected_thread = None;
+                    self.messages.clear();
+                    self.thread_media.clear();
+                    self.pending_outbound.clear();
+                    self.status_banner = "Đã đăng xuất và xóa phiên an toàn.".into();
+                }
+                WorkerEvent::WsStatus(st) => {
+                    let newly_rejected = matches!(st, LinkStatus::AuthRejected { .. })
+                        && !matches!(self.ws_status, LinkStatus::AuthRejected { .. });
+                    self.ws_status = st.clone();
+                    if let LinkStatus::AuthRejected { code } = st {
+                        let msg = session_expired_reason_vi(code);
+                        self.error_banner = Some(msg.clone());
+                        if newly_rejected {
+                            let window_hidden = self
+                                .tray
+                                .as_ref()
+                                .map(|t| !t.is_window_visible())
+                                .unwrap_or(false);
+                            let focused = ctx.input(|i| i.focused);
+                            if window_hidden || !focused {
+                                self.notifier.notify_incoming_message(
+                                    "ZaloRust — Phiên đăng nhập bị ngắt",
+                                    &msg,
+                                    self.config.desktop.enable_toast,
+                                    false,
+                                );
+                            }
+                        }
+                    } else if matches!(st, LinkStatus::Online) {
+                        self.error_banner = None;
+                    }
+                }
+                WorkerEvent::ThreadsLoaded(list) => {
+                    self.threads = list;
+                }
+                WorkerEvent::MessagesLoaded {
+                    thread_id,
+                    messages,
+                } => {
+                    self.typing_peers.remove(&thread_id);
+                    if self.selected_thread.as_deref() == Some(thread_id.as_str()) {
+                        let known_ids: HashSet<&str> =
+                            messages.iter().map(|m| m.msg_id.as_str()).collect();
+                        self.pending_outbound
+                            .retain(|p| p.thread_id != thread_id || !known_ids.contains(p.local_id.as_str()));
+                        self.messages = messages;
+                    }
+                }
+                WorkerEvent::ThreadMediaLoaded { thread_id, items } => {
+                    if self.selected_thread.as_deref() == Some(thread_id.as_str()) {
+                        self.thread_media = items;
+                    }
+                }
+                WorkerEvent::MessageSendAck { local_id, success } => {
+                    if success {
+                        self.acked_sent_ids.insert(local_id.clone());
+                        self.pending_outbound.retain(|p| p.local_id != local_id);
+                    } else if let Some(item) =
+                        self.pending_outbound.iter_mut().find(|p| p.local_id == local_id)
+                    {
+                        item.failed = true;
+                    }
+                }
+                WorkerEvent::SearchResults(hits) => {
+                    self.search_results = hits;
+                }
+                WorkerEvent::StatsUpdated { store, cache } => {
+                    if let Some(ref tray) = self.tray {
+                        tray.update_unread(store.total_unread);
+                    }
+                    self.store_stats = store;
+                    self.cache_stats = cache;
+                }
+                WorkerEvent::VaultStateChanged { unlocked } => {
+                    self.vault_unlocked = unlocked;
+                }
+                WorkerEvent::ThumbnailDecoded {
+                    thumb_hash,
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    let color_img =
+                        ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
+                    let tex = ctx.load_texture(
+                        format!("thumb_{thumb_hash}"),
+                        color_img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.textures.insert(thumb_hash, tex);
+                }
+                WorkerEvent::AvatarDecoded {
+                    id,
+                    width,
+                    height,
+                    mut rgba,
+                } => {
+                    mask_circle_rgba(width, height, &mut rgba);
+                    let color_img =
+                        ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
+                    let tex = ctx.load_texture(
+                        format!("ava_{id}"),
+                        color_img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.avatars.insert(id, tex);
+                }
+                WorkerEvent::FullImageDecoded {
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    if let Some(ref mut lb) = self.lightbox {
+                        let color_img = ColorImage::from_rgba_unmultiplied(
+                            [width as usize, height as usize],
+                            &rgba,
+                        );
+                        lb.texture = Some(ctx.load_texture(
+                            format!("lightbox_full_{}", lb.index),
+                            color_img,
+                            TextureOptions::LINEAR,
+                        ));
+                        lb.raw_rgba = Some((width, height, rgba));
+                    }
+                }
+                WorkerEvent::EmojiPngDecoded {
+                    codepoint,
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    let color_img = ColorImage::from_rgba_unmultiplied(
+                        [width as usize, height as usize],
+                        &rgba,
+                    );
+                    let tex = ctx.load_texture(
+                        format!("twemoji_{codepoint}"),
+                        color_img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.emoji_textures.insert(codepoint, tex);
+                }
+                WorkerEvent::StickersFound(items) => {
+                    self.sticker_loading = false;
+                    self.sticker_results = items;
+                }
+                WorkerEvent::PollLoaded(info) => {
+                    if info.poll_id > 0 {
+                        self.polls.insert(info.poll_id, info);
+                    }
+                }
+                WorkerEvent::PinnedBanner {
+                    thread_id,
+                    sender,
+                    preview,
+                } => {
+                    self.pinned_banners.insert(thread_id, (sender, preview));
+                }
+                WorkerEvent::IncomingNotification {
+                    title,
+                    body,
+                    thread_id,
+                    total_unread,
+                } => {
+                    self.typing_peers.remove(&thread_id);
+                    if let Some(ref tray) = self.tray {
+                        tray.update_unread(total_unread);
+                    }
+                    let window_hidden = self
+                        .tray
+                        .as_ref()
+                        .map(|t| !t.is_window_visible())
+                        .unwrap_or(false);
+                    let focused = ctx.input(|i| i.focused);
+                    let active_same = self.selected_thread.as_deref() == Some(thread_id.as_str());
+                    if window_hidden || !focused || !active_same {
+                        self.notifier.notify_incoming_message(
+                            &title,
+                            &body,
+                            self.config.desktop.enable_toast,
+                            self.config.desktop.toast_hide_preview,
+                        );
+                    }
+                }
+                WorkerEvent::AutoSyncCompleted {
+                    pushed,
+                    pulled,
+                    media_archived,
+                    ts_ms,
+                } => {
+                    let time_str = Local
+                        .timestamp_millis_opt(ts_ms)
+                        .single()
+                        .map(|dt| dt.format("%H:%M:%S").to_string())
+                        .unwrap_or_default();
+                    self.last_sync_summary = Some(format!(
+                        "Lần đồng bộ cuối lúc {time_str} (đẩy {pushed} tin, kéo {pulled} tin, archive {media_archived} media)."
+                    ));
+                }
+                WorkerEvent::UpdateCheckResult(res) => {
+                    self.update_busy = false;
+                    match res {
+                        Ok(Some(info)) => {
+                            self.update_status = format!(
+                                "Có phiên bản mới v{} (hiện tại v{}) — đã sẵn sàng xác thực SHA-256.",
+                                info.version,
+                                updater::CURRENT_VERSION
+                            );
+                            self.update_banner_dismissed = false;
+                            self.available_update = Some(info);
+                        }
+                        Ok(None) => {
+                            self.available_update = None;
+                            self.update_status = format!(
+                                "Bạn đang dùng phiên bản mới nhất (v{}).",
+                                updater::CURRENT_VERSION
+                            );
+                        }
+                        Err(e) => {
+                            self.update_status = format!("Kiểm tra cập nhật thất bại: {e}");
+                        }
+                    }
+                }
+                WorkerEvent::UpdateReadyToRestart(msg) => {
+                    self.update_busy = false;
+                    self.force_exit_for_update = true;
+                    self.update_status = msg.clone();
+                    self.status_banner = msg;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                WorkerEvent::CloudStorageStatus(msg) => {
+                    self.cloud_status = msg;
+                }
+                WorkerEvent::PhoneSyncUpdated(prog) => {
+                    self.phone_sync_progress = prog;
+                }
+                WorkerEvent::TypingUpdated {
+                    thread_id,
+                    sender_name,
+                    is_typing,
+                } => {
+                    if is_typing {
+                        self.typing_peers.insert(
+                            thread_id,
+                            (sender_name, Instant::now() + Duration::from_secs(6)),
+                        );
+                    } else {
+                        self.typing_peers.remove(&thread_id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        if !self.logged_in || self.tab != ActiveTab::Chat {
+            return;
+        }
+        // Ctrl+K or Ctrl+F -> Jump directly to search box
+        let focus_search =
+            ctx.input(|i| i.modifiers.command && (i.key_pressed(Key::K) || i.key_pressed(Key::F)));
+        if focus_search {
+            ctx.memory_mut(|m| m.request_focus(Id::new("sidebar_search_input")));
+        }
+
+        // Escape cascade: Lightbox -> Context Menu -> Create Poll -> Forward -> Edit -> Reply -> Image -> Emoji Popover -> Search
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.lightbox.is_some() {
+                self.lightbox = None;
+            } else if self.msg_menu.is_some() {
+                self.msg_menu = None;
+            } else if self.show_create_poll {
+                self.show_create_poll = false;
+            } else if self.forward_modal_msg.is_some() {
+                self.forward_modal_msg = None;
+                self.forward_search.clear();
+            } else if self.pending_edit.is_some() {
+                self.pending_edit = None;
+                self.composer.clear();
+            } else if self.pending_reply.is_some() {
+                self.pending_reply = None;
+            } else if self.pending_image.is_some() {
+                self.pending_image = None;
+            } else if self.show_emoji_picker {
+                self.show_emoji_picker = false;
+            } else if !self.search_query.is_empty() {
+                self.search_query.clear();
+                self.search_results.clear();
+            }
+        }
+    }
+
+    fn handle_close_to_tray(&self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let force_quit = self.force_exit_for_update
+                || self
+                    .tray
+                    .as_ref()
+                    .map(|t| t.is_quit_requested())
+                    .unwrap_or(true);
+            if self.config.desktop.close_to_tray && !force_quit {
+                if let Some(ref tray) = self.tray {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    tray.hide_window();
+                }
+            }
+        }
+    }
+
+    fn handle_clipboard_and_drop(&mut self, ctx: &egui::Context, thread_id: &str, is_group: bool) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if dropped.len() == 1 {
+            self.stage_or_send_path(ctx, dropped[0].clone(), thread_id, is_group, true);
+        } else {
+            for path in dropped {
+                self.stage_or_send_path(ctx, path, thread_id, is_group, false);
+            }
+        }
+
+        // egui-winit 0.31 intercepts Ctrl+V and returns early without emitting Event::Key(V, pressed=true)
+        // when the clipboard contains an image (because clipboard.get() only reads text).
+        // Detect Ctrl+V via Win32 rising-edge key state (focused window) + cross-platform egui fallback.
+        let focused = ctx.input(|i| i.focused);
+        let win_ctrl_v = poll_win32_ctrl_v_edge(focused, &mut self.prev_ctrl_v_down);
+        let egui_ctrl_v = !win_ctrl_v
+            && ctx.input(|i| {
+                i.events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::Key {
+                            key: Key::V,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if modifiers.command
+                    )
+                })
+            });
+        if win_ctrl_v || egui_ctrl_v {
+            let _ = self.try_paste_clipboard_media(ctx, thread_id, is_group, false);
+        }
+    }
+
+    fn try_paste_clipboard_media(
+        &mut self,
+        ctx: &egui::Context,
+        thread_id: &str,
+        is_group: bool,
+        report_empty: bool,
+    ) -> bool {
+        // 1. Raw image bitmap in clipboard (Win+Shift+S, Snipping Tool, PrtSc, Copy Image)
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            if let Ok(img) = cb.get_image() {
+                let w = img.width as u32;
+                let h = img.height as u32;
+                let rgba = img.bytes.into_owned();
+                if let Ok(png_bytes) = encode_png_from_rgba(w, h, &rgba) {
+                    let color_img =
+                        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                    let tex = ctx.load_texture(
+                        "clipboard_preview",
+                        color_img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.pending_image = Some(PendingClipboardImage {
+                        bytes: png_bytes,
+                        filename: format!(
+                            "clipboard_{}.png",
+                            chrono::Utc::now().timestamp_millis()
+                        ),
+                        width: w,
+                        height: h,
+                        preview_tex: Some(tex),
+                    });
+                    self.status_banner =
+                        format!("Đã dán ảnh từ Clipboard ({w}×{h}). Bấm Enter hoặc 'Gửi ảnh này' để gửi.");
+                    return true;
+                }
+            }
+        }
+
+        // 2. Copied files from Windows Explorer (CF_HDROP)
+        let files = read_clipboard_file_paths();
+        if !files.is_empty() {
+            let single = files.len() == 1;
+            for path in files {
+                self.stage_or_send_path(ctx, path, thread_id, is_group, single);
+            }
+            return true;
+        }
+
+        if report_empty {
+            self.status_banner =
+                "Clipboard hiện không có hình ảnh hoặc tệp nào để dán.".into();
+        }
+        false
+    }
+
+    fn stage_or_send_path(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        thread_id: &str,
+        is_group: bool,
+        allow_stage_preview: bool,
+    ) {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
+            if let Ok(bytes) = std::fs::read(&path) {
+                if let Ok((w, h, rgba)) = decode_rgba(&bytes) {
+                    let filename = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "image.png".into());
+                    if allow_stage_preview {
+                        let color_img =
+                            ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                        let tex = ctx.load_texture(
+                            "staged_image_preview",
+                            color_img,
+                            TextureOptions::LINEAR,
+                        );
+                        self.pending_image = Some(PendingClipboardImage {
+                            bytes,
+                            filename,
+                            width: w,
+                            height: h,
+                            preview_tex: Some(tex),
+                        });
+                    } else {
+                        let _ = self.worker.cmd_tx.send(UiCommand::SendImage {
+                            thread_id: thread_id.to_string(),
+                            is_group,
+                            bytes,
+                            filename,
+                            width: w,
+                            height: h,
+                        });
+                    }
+                    return;
+                }
+            }
+        }
+        let _ = self.worker.cmd_tx.send(UiCommand::SendFile {
+            thread_id: thread_id.to_string(),
+            is_group,
+            path,
+        });
+    }
+
+    fn open_lightbox_for(&mut self, media_hash: Option<String>, fallback_url: Option<String>, title: String) {
+        let mut gallery: Vec<LightboxEntry> = self
+            .messages
+            .iter()
+            .filter(|m| is_photo_msg(m))
+            .map(|m| LightboxEntry {
+                title: m
+                    .media_filename
+                    .clone()
+                    .unwrap_or_else(|| "image.jpg".into()),
+                media_hash: m.media_hash.clone(),
+                fallback_url: m.media_url.clone().or_else(|| m.media_thumb_url.clone()),
+            })
+            .collect();
+
+        // Also include photos from thread_media gallery not yet in visible messages window
+        for m in &self.thread_media {
+            if is_photo_msg(m)
+                && !gallery
+                    .iter()
+                    .any(|g| g.media_hash.is_some() && g.media_hash == m.media_hash)
+            {
+                gallery.push(LightboxEntry {
+                    title: m
+                        .media_filename
+                        .clone()
+                        .unwrap_or_else(|| "image.jpg".into()),
+                    media_hash: m.media_hash.clone(),
+                    fallback_url: m.media_url.clone().or_else(|| m.media_thumb_url.clone()),
+                });
+            }
+        }
+
+        let target_idx = gallery
+            .iter()
+            .position(|g| {
+                (media_hash.is_some() && g.media_hash == media_hash)
+                    || (fallback_url.is_some() && g.fallback_url == fallback_url)
+            })
+            .unwrap_or_else(|| {
+                gallery.push(LightboxEntry {
+                    title,
+                    media_hash: media_hash.clone(),
+                    fallback_url: fallback_url.clone(),
+                });
+                gallery.len() - 1
+            });
+
+        self.lightbox = Some(LightboxState {
+            gallery,
+            index: target_idx,
+            zoom: 1.0,
+            texture: None,
+            raw_rgba: None,
+        });
+        let _ = self.worker.cmd_tx.send(UiCommand::RequestFullImage {
+            media_hash,
+            fallback_url,
+        });
+    }
+
+    fn navigate_lightbox(&mut self, delta: isize) {
+        let Some(ref mut lb) = self.lightbox else {
+            return;
+        };
+        if lb.gallery.len() <= 1 {
+            return;
+        }
+        let len = lb.gallery.len() as isize;
+        let next = (lb.index as isize + delta).rem_euclid(len) as usize;
+        lb.index = next;
+        lb.zoom = 1.0;
+        lb.texture = None;
+        lb.raw_rgba = None;
+        if let Some(entry) = lb.gallery.get(next).cloned() {
+            let _ = self.worker.cmd_tx.send(UiCommand::RequestFullImage {
+                media_hash: entry.media_hash,
+                fallback_url: entry.fallback_url,
+            });
+        }
+    }
+
+    fn request_avatar_if_needed(&mut self, id: &str, avatar_url: Option<&str>) {
+        if let Some(url) = avatar_url {
+            if !url.is_empty() && self.avatars.mark_requested(id) {
+                let _ = self.worker.cmd_tx.send(UiCommand::RequestAvatar {
+                    id: id.to_string(),
+                    url: url.to_string(),
+                });
+            }
+        }
+    }
+
+    fn select_thread(&mut self, tid: String) {
+        self.selected_thread = Some(tid.clone());
+        self.messages_limit = 200;
+        self.pending_reply = None;
+        self.pending_edit = None;
+        self.msg_menu = None;
+        self.show_emoji_picker = false;
+        self.show_create_poll = false;
+        self.force_scroll_bottom = true;
+        self.near_bottom = true;
+        let _ = self.worker.cmd_tx.send(UiCommand::SelectThread(tid));
+    }
+
+    fn ensure_emoji_requested(&mut self, codepoint: &str) {
+        if !self.emoji_textures.contains_key(codepoint)
+            && self.emoji_requested.insert(codepoint.to_string())
+        {
+            let _ = self
+                .worker
+                .cmd_tx
+                .send(UiCommand::RequestEmojiPng(codepoint.to_string()));
+        }
+    }
+
+    fn trigger_sticker_search(&mut self, keyword: &str) {
+        let kw = keyword.trim();
+        if kw.is_empty() {
+            return;
+        }
+        self.sticker_query = kw.to_string();
+        self.sticker_loading = true;
+        self.sticker_initial_loaded = true;
+        let _ = self
+            .worker
+            .cmd_tx
+            .send(UiCommand::SearchStickers(kw.to_string()));
+    }
+
+    /// Left Zalo-style 58px Navigation Rail.
+    fn render_nav_rail(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+        let rail_frame = Frame::new()
+            .fill(p.nav_bg)
+            .inner_margin(Margin::symmetric(8, 12));
+
+        egui::SidePanel::left("nav_rail")
+            .exact_width(58.0)
+            .resizable(false)
+            .frame(rail_frame)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    let (ava_rect, ava_resp) =
+                        ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                    let label_name = if self.display_name.is_empty() {
+                        "ZaloRust"
+                    } else {
+                        &self.display_name
+                    };
+                    theme::draw_avatar(
+                        ui,
+                        ava_rect.center(),
+                        19.0,
+                        &self.uid,
+                        label_name,
+                        false,
+                        self.avatars.peek(&self.uid),
+                        p.nav_bg,
+                    );
+                    if self.logged_in {
+                        let dot_color = match &self.ws_status {
+                            LinkStatus::Online => p.online_green,
+                            LinkStatus::Connecting | LinkStatus::Reconnecting { .. } => {
+                                p.warn_amber
+                            }
+                            LinkStatus::AuthRejected { .. } => p.badge_red,
+                        };
+                        let dot_pos = Pos2::new(ava_rect.max.x - 5.0, ava_rect.max.y - 5.0);
+                        ui.painter().circle_filled(dot_pos, 6.2, p.nav_bg);
+                        ui.painter().circle_filled(dot_pos, 4.6, dot_color);
+                    }
+                    let status_tip = if self.logged_in {
+                        format!(
+                            "{} ({})",
+                            self.display_name,
+                            match self.ws_status {
+                                LinkStatus::Online => "Trực tuyến",
+                                LinkStatus::Connecting => "Đang kết nối...",
+                                LinkStatus::Reconnecting { .. } => "Đang kết nối lại...",
+                                LinkStatus::AuthRejected { .. } => "Phiên hết hạn",
+                            }
+                        )
+                    } else {
+                        "Chưa đăng nhập Zalo".into()
+                    };
+                    ava_resp.on_hover_text(status_tip);
+
+                    ui.add_space(18.0);
+
+                    if theme::nav_rail_button(
+                        ui,
+                        "💬",
+                        "Trò chuyện (Ctrl+K tìm nhanh)",
+                        self.tab == ActiveTab::Chat,
+                        self.store_stats.total_unread,
+                        &p,
+                    )
+                    .clicked()
+                    {
+                        self.tab = ActiveTab::Chat;
+                    }
+
+                    ui.add_space(6.0);
+
+                    if theme::nav_rail_button(
+                        ui,
+                        "⚙",
+                        "Kho E2EE & Cài đặt",
+                        self.tab == ActiveTab::VaultSettings,
+                        0,
+                        &p,
+                    )
+                    .clicked()
+                    {
+                        self.tab = ActiveTab::VaultSettings;
+                    }
+
+                    ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                        if self.logged_in
+                            && theme::nav_rail_button(ui, "⏻", "Đăng xuất", false, 0, &p).clicked()
+                        {
+                            let _ = self.worker.cmd_tx.send(UiCommand::Logout);
+                        }
+
+                        if self.tray.is_some() {
+                            ui.add_space(4.0);
+                            if theme::nav_rail_button(
+                                ui,
+                                "⬇",
+                                "Thu gọn xuống khay hệ thống (System Tray)",
+                                false,
+                                0,
+                                &p,
+                            )
+                            .clicked()
+                            {
+                                if let Some(ref tray) = self.tray {
+                                    tray.hide_window();
+                                }
+                            }
+                        }
+
+                        ui.add_space(4.0);
+                        let cur_preset = self.current_theme_preset();
+                        let next_preset = cur_preset.next();
+                        let theme_icon = if cur_preset.is_dark() { "☀" } else { "🎨" };
+                        let theme_tip = format!(
+                            "Giao diện hiện tại: {} — Bấm để đổi sang {}",
+                            cur_preset.label(),
+                            next_preset.label()
+                        );
+                        if theme::nav_rail_button(ui, theme_icon, &theme_tip, false, 0, &p)
+                            .clicked()
+                        {
+                            self.set_theme_preset(ctx, next_preset);
+                            self.status_banner =
+                                format!("Đã đổi giao diện: {}", next_preset.label());
+                            let _ = self
+                                .worker
+                                .cmd_tx
+                                .send(UiCommand::SaveConfig(Box::new(self.config.clone())));
+                        }
+
+                        if self.logged_in {
+                            ui.add_space(4.0);
+                            if theme::nav_rail_button(
+                                ui,
+                                "↻",
+                                "Đồng bộ lại bạn bè & nhóm",
+                                false,
+                                0,
+                                &p,
+                            )
+                            .clicked()
+                            {
+                                let _ = self.worker.cmd_tx.send(UiCommand::RefreshDirectory);
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_login_screen(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+        let canvas = Frame::new().fill(p.chat_bg);
+        egui::CentralPanel::default().frame(canvas).show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(48.0);
+                Frame::new()
+                    .fill(p.surface_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(Margin::same(28))
+                    .show(ui, |ui| {
+                        ui.set_max_width(380.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("ZaloRust")
+                                    .size(26.0)
+                                    .strong()
+                                    .color(p.accent),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Đăng nhập bằng mã QR")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "Siêu nhẹ • Bảo vệ phiên bằng Windows DPAPI • Lưu trữ E2EE",
+                                )
+                                .small()
+                                .color(p.text_muted),
+                            );
+                            ui.add_space(20.0);
+
+                            let btn = Button::new(
+                                RichText::new("Tạo mã QR đăng nhập")
+                                    .size(14.5)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(p.accent)
+                            .corner_radius(CornerRadius::same(10))
+                            .min_size(Vec2::new(220.0, 38.0));
+
+                            if ui.add(btn).clicked() {
+                                let _ = self.worker.cmd_tx.send(UiCommand::RequestQr);
+                            }
+
+                            ui.add_space(18.0);
+                            if let Some((width, ref modules)) = self.qr_matrix {
+                                Frame::new()
+                                    .fill(Color32::WHITE)
+                                    .stroke(Stroke::new(1.0_f32, p.border))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::same(10))
+                                    .show(ui, |ui| {
+                                        draw_qr_matrix(ui, width, modules, 236.0);
+                                    });
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new("Mở Zalo trên điện thoại → Quét QR → Đăng nhập")
+                                        .small()
+                                        .color(p.text_secondary),
+                                );
+                            }
+
+                            ui.add_space(14.0);
+                            ui.label(RichText::new(&self.status_banner).color(p.text_secondary));
+                            if let Some(ref err) = self.error_banner {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(err).color(p.badge_red));
+                            }
+                        });
+                    });
+            });
+        });
+    }
+
+    fn render_chat_view(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+
+        // 1. Conversation Sidebar (320px)
+        let sidebar_frame = Frame::new()
+            .fill(p.sidebar_bg)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .inner_margin(Margin::same(0));
+
+        egui::SidePanel::left("conversation_sidebar")
+            .resizable(true)
+            .default_width(320.0)
+            .min_width(250.0)
+            .max_width(440.0)
+            .frame(sidebar_frame)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(12, 12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Tin nhắn")
+                                    .size(17.0)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (st_txt, st_col) = match &self.ws_status {
+                                    LinkStatus::Online => ("Trực tuyến", p.online_green),
+                                    LinkStatus::Connecting => ("Đang kết nối", p.warn_amber),
+                                    LinkStatus::Reconnecting { .. } => ("Kết nối lại", p.warn_amber),
+                                    LinkStatus::AuthRejected { .. } => ("Hết phiên", p.badge_red),
+                                };
+                                ui.label(RichText::new(format!("● {st_txt}")).small().color(st_col));
+                            });
+                        });
+
+                        ui.add_space(8.0);
+                        Frame::new()
+                            .fill(p.input_bg)
+                            .corner_radius(CornerRadius::same(18))
+                            .inner_margin(Margin::symmetric(12, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("🔍").color(p.text_muted));
+                                    let resp = ui.add(
+                                        TextEdit::singleline(&mut self.search_query)
+                                            .id(Id::new("sidebar_search_input"))
+                                            .frame(false)
+                                            .desired_width(ui.available_width())
+                                            .hint_text("Tìm bạn, nhóm hoặc tin nhắn (Ctrl+K)..."),
+                                    );
+                                    if resp.changed() {
+                                        if self.search_query.trim().is_empty() {
+                                            self.search_results.clear();
+                                        } else {
+                                            let _ = self.worker.cmd_tx.send(
+                                                UiCommand::SearchMessages(self.search_query.clone()),
+                                            );
+                                        }
+                                    }
+                                });
+                            });
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            self.filter_pill(ui, ThreadFilter::All, "Tất cả", &p);
+                            self.filter_pill(ui, ThreadFilter::Groups, "Nhóm", &p);
+                            let unread_lbl = if self.store_stats.total_unread > 0 {
+                                format!("Chưa đọc ({})", self.store_stats.total_unread)
+                            } else {
+                                "Chưa đọc".into()
+                            };
+                            self.filter_pill(ui, ThreadFilter::Unread, &unread_lbl, &p);
+                        });
+                    });
+
+                ui.separator();
+
+                let mut select_id: Option<String> = None;
+                let mut thread_cmds: Vec<UiCommand> = Vec::new();
+                let mut avatar_requests: Vec<(String, String)> = Vec::new();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("thread_list_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let query_trimmed = self.search_query.trim();
+
+                        if !query_trimmed.is_empty() {
+                            let folded_q = fold_vietnamese(query_trimmed);
+                            let matched_threads: Vec<&ThreadRecord> = self
+                                .threads
+                                .iter()
+                                .filter(|t| fold_vietnamese(&t.name).contains(&folded_q))
+                                .take(20)
+                                .collect();
+
+                            Frame::new()
+                                .inner_margin(Margin::symmetric(12, 6))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Bạn bè & Nhóm ({})",
+                                            matched_threads.len()
+                                        ))
+                                        .small()
+                                        .strong()
+                                        .color(p.text_muted),
+                                    );
+                                });
+                            for t in matched_threads {
+                                if let Some(ref url) = t.avatar {
+                                    avatar_requests.push((t.id.clone(), url.clone()));
+                                }
+                                let is_sel = self.selected_thread.as_deref() == Some(t.id.as_str());
+                                let resp = draw_thread_card(
+                                    ui,
+                                    t,
+                                    is_sel,
+                                    self.avatars.peek(&t.id),
+                                    None,
+                                    &p,
+                                );
+                                if resp.clicked() {
+                                    select_id = Some(t.id.clone());
+                                }
+                                attach_thread_context_menu(&resp, t, &mut thread_cmds);
+                            }
+
+                            Frame::new()
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Tin nhắn khớp FTS5 ({})",
+                                            self.search_results.len()
+                                        ))
+                                        .small()
+                                        .strong()
+                                        .color(p.text_muted),
+                                    );
+                                });
+                            for hit in &self.search_results {
+                                Frame::new()
+                                    .inner_margin(Margin::symmetric(12, 4))
+                                    .show(ui, |ui| {
+                                        let resp = ui.add(
+                                            Button::new(
+                                                RichText::new(format!(
+                                                    "{}\n{}",
+                                                    hit.sender_name,
+                                                    truncate_chars(&hit.content, 52)
+                                                ))
+                                                .size(13.0),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .frame(false),
+                                        );
+                                        if resp.clicked() {
+                                            select_id = Some(hit.thread_id.clone());
+                                        }
+                                    });
+                            }
+                        } else {
+                            let mut shown = 0usize;
+                            for thread in &self.threads {
+                                match self.filter {
+                                    ThreadFilter::Groups if !thread.is_group => continue,
+                                    ThreadFilter::Unread if thread.unread_count <= 0 => continue,
+                                    _ => {}
+                                }
+                                shown += 1;
+                                if shown <= 45 {
+                                    if let Some(ref url) = thread.avatar {
+                                        avatar_requests.push((thread.id.clone(), url.clone()));
+                                    }
+                                }
+                                let is_sel =
+                                    self.selected_thread.as_deref() == Some(thread.id.as_str());
+                                let typing_preview = self
+                                    .typing_peers
+                                    .get(&thread.id)
+                                    .filter(|(_, exp)| *exp > Instant::now())
+                                    .map(|(who, _)| {
+                                        if thread.is_group {
+                                            format!("✏ {who} đang soạn tin...")
+                                        } else {
+                                            "✏ Đang soạn tin...".to_string()
+                                        }
+                                    });
+                                let resp = draw_thread_card(
+                                    ui,
+                                    thread,
+                                    is_sel,
+                                    self.avatars.peek(&thread.id),
+                                    typing_preview.as_deref(),
+                                    &p,
+                                );
+                                if resp.clicked() {
+                                    select_id = Some(thread.id.clone());
+                                }
+                                attach_thread_context_menu(&resp, thread, &mut thread_cmds);
+                            }
+                            if shown == 0 {
+                                ui.add_space(36.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("Chưa có hội thoại nào trong mục này")
+                                            .color(p.text_muted),
+                                    );
+                                });
+                            }
+                        }
+                    });
+
+                for (id, url) in avatar_requests {
+                    self.request_avatar_if_needed(&id, Some(&url));
+                }
+                for cmd in thread_cmds {
+                    let _ = self.worker.cmd_tx.send(cmd);
+                }
+                if let Some(tid) = select_id {
+                    self.select_thread(tid);
+                    if !self.search_query.is_empty() {
+                        self.search_query.clear();
+                        self.search_results.clear();
+                    }
+                }
+            });
+
+        // 2. Collapsible Right Info Drawer (Thread Photos / Files / Links)
+        if self.show_info_drawer {
+            if let Some(tid) = self.selected_thread.clone() {
+                self.render_info_drawer(ctx, &tid);
+            }
+        }
+
+        // 3. Main Chat Panel
+        let chat_frame = Frame::new().fill(p.chat_bg).inner_margin(Margin::same(0));
+        egui::CentralPanel::default()
+            .frame(chat_frame)
+            .show(ctx, |ui| {
+                // Prominent Session Kicked / Expired Banner (visible whether a thread is selected or not)
+                if let LinkStatus::AuthRejected { code } = self.ws_status {
+                    let banner_frame = Frame::new()
+                        .fill(if p.dark {
+                            Color32::from_rgb(86, 22, 28)
+                        } else {
+                            Color32::from_rgb(254, 226, 226)
+                        })
+                        .stroke(Stroke::new(1.0_f32, p.badge_red))
+                        .inner_margin(Margin::symmetric(16, 10));
+                    egui::TopBottomPanel::top("session_expired_banner")
+                        .frame(banner_frame)
+                        .show_inside(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("⚠ {}", session_expired_reason_vi(code)))
+                                        .strong()
+                                        .color(if p.dark {
+                                            Color32::from_rgb(254, 202, 202)
+                                        } else {
+                                            Color32::from_rgb(153, 27, 27)
+                                        }),
+                                );
+                                ui.add_space(8.0);
+                                let relogin_btn = Button::new(
+                                    RichText::new("🔑 Đăng nhập lại bằng QR")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(p.badge_red)
+                                .corner_radius(CornerRadius::same(8));
+                                if ui.add(relogin_btn).clicked() {
+                                    let _ = self.worker.cmd_tx.send(UiCommand::ReLoginQr);
+                                }
+                                let retry_btn = Button::new(
+                                    RichText::new("↻ Kiểm tra lại").color(p.text_primary),
+                                )
+                                .fill(p.surface_bg)
+                                .corner_radius(CornerRadius::same(8));
+                                if ui.add(retry_btn).clicked() {
+                                    let _ = self.worker.cmd_tx.send(UiCommand::CheckSession);
+                                }
+                            });
+                        });
+                }
+
+                let Some(tid) = self.selected_thread.clone() else {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(130.0);
+                        ui.label(
+                            RichText::new("Chào mừng đến với ZaloRust")
+                                .size(22.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "Chọn một cuộc trò chuyện bên trái để bắt đầu nhắn tin (Ctrl+K để tìm nhanh).",
+                            )
+                            .color(p.text_secondary),
+                        );
+                        ui.add_space(16.0);
+                        if !self.status_banner.is_empty() {
+                            ui.label(
+                                RichText::new(&self.status_banner)
+                                    .small()
+                                    .color(p.text_muted),
+                            );
+                        }
+                        if let Some(ref err) = self.error_banner {
+                            ui.add_space(8.0);
+                            Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 28))
+                                .stroke(Stroke::new(1.0_f32, p.badge_red))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(14, 8))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(err).color(p.badge_red));
+                                });
+                        }
+                    });
+                    return;
+                };
+
+                let thread_meta = self.threads.iter().find(|t| t.id == tid).cloned();
+                let is_group = thread_meta.as_ref().map(|t| t.is_group).unwrap_or(false);
+                let is_muted = thread_meta.as_ref().map(|t| t.is_muted).unwrap_or(false);
+                let is_pinned = thread_meta.as_ref().map(|t| t.is_pinned).unwrap_or(false);
+                let thread_title = thread_meta
+                    .as_ref()
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| tid.clone());
+                let thread_avatar_url = thread_meta.as_ref().and_then(|t| t.avatar.clone());
+                self.request_avatar_if_needed(&tid, thread_avatar_url.as_deref());
+                self.handle_clipboard_and_drop(ctx, &tid, is_group);
+
+                // Thread Header (62px)
+                let header_frame = Frame::new()
+                    .fill(p.surface_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .inner_margin(Margin::symmetric(16, 10));
+                egui::TopBottomPanel::top("chat_header")
+                    .frame(header_frame)
+                    .show_inside(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (ava_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                            theme::draw_avatar(
+                                ui,
+                                ava_r.center(),
+                                19.0,
+                                &tid,
+                                &thread_title,
+                                is_group,
+                                self.avatars.peek(&tid),
+                                p.surface_bg,
+                            );
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&thread_title)
+                                            .size(15.5)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    if is_pinned {
+                                        ui.label(RichText::new("📌").small().color(p.accent));
+                                    }
+                                    if is_muted {
+                                        ui.label(RichText::new("🔕").small().color(p.text_muted));
+                                    }
+                                });
+                                let active_typing = self
+                                    .typing_peers
+                                    .get(&tid)
+                                    .filter(|(_, exp)| *exp > Instant::now())
+                                    .map(|(who, _)| {
+                                        let dots = match ((ui.input(|i| i.time) * 2.5) as usize) % 3 {
+                                            0 => ".",
+                                            1 => "..",
+                                            _ => "...",
+                                        };
+                                        if is_group {
+                                            format!("✏ {who} đang soạn tin{dots}")
+                                        } else {
+                                            format!("✏ Đang soạn tin{dots}")
+                                        }
+                                    });
+                                if let Some(ref typing_str) = active_typing {
+                                    ui.label(
+                                        RichText::new(typing_str)
+                                            .small()
+                                            .italics()
+                                            .color(p.accent),
+                                    );
+                                } else {
+                                    let sub = if is_group {
+                                        "Nhóm trò chuyện"
+                                    } else {
+                                        "Trò chuyện cá nhân"
+                                    };
+                                    ui.label(RichText::new(sub).small().color(p.text_muted));
+                                }
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                // Info drawer toggle (Photos / Files / Links)
+                                let info_btn = Button::new(
+                                    RichText::new("ℹ Kho Ảnh & Tệp").size(12.5).color(
+                                        if self.show_info_drawer {
+                                            Color32::WHITE
+                                        } else {
+                                            p.text_primary
+                                        },
+                                    ),
+                                )
+                                .fill(if self.show_info_drawer {
+                                    p.accent
+                                } else {
+                                    p.input_bg
+                                })
+                                .corner_radius(CornerRadius::same(8));
+                                if ui.add(info_btn).clicked() {
+                                    self.show_info_drawer = !self.show_info_drawer;
+                                    if self.show_info_drawer {
+                                        let _ = self
+                                            .worker
+                                            .cmd_tx
+                                            .send(UiCommand::LoadThreadMedia(tid.clone()));
+                                    }
+                                }
+
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new("⬆ Tải thêm tin cũ").size(12.5),
+                                        )
+                                        .corner_radius(CornerRadius::same(8)),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = self.worker.cmd_tx.send(UiCommand::LoadOlderHistory {
+                                        thread_id: tid.clone(),
+                                        is_group,
+                                        current_limit: self.messages_limit,
+                                    });
+                                    self.messages_limit = self.messages_limit.saturating_add(200).min(5000);
+                                }
+                            });
+                        });
+                    });
+
+                // Optional Pinned Message Banner right below thread header
+                if let Some((pin_sender, pin_preview)) = self.pinned_banners.get(&tid).cloned() {
+                    let mut dismiss_pin = false;
+                    let pin_frame = Frame::new()
+                        .fill(if p.dark {
+                            Color32::from_rgb(24, 38, 58)
+                        } else {
+                            Color32::from_rgb(239, 246, 255)
+                        })
+                        .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.35)))
+                        .inner_margin(Margin::symmetric(16, 6));
+                    egui::TopBottomPanel::top("pinned_msg_banner")
+                        .frame(pin_frame)
+                        .show_inside(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("📌 Tin ghim:").small().strong().color(p.accent));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}: {}",
+                                        pin_sender,
+                                        truncate_chars(&pin_preview, 85)
+                                    ))
+                                    .small()
+                                    .color(p.text_primary),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("✕").clicked() {
+                                        dismiss_pin = true;
+                                    }
+                                });
+                            });
+                        });
+                    if dismiss_pin {
+                        self.pinned_banners.remove(&tid);
+                    }
+                }
+
+                // Bottom Composer Panel
+                let composer_frame = Frame::new()
+                    .fill(p.surface_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .inner_margin(Margin::symmetric(14, 10));
+                egui::TopBottomPanel::bottom("chat_composer")
+                    .frame(composer_frame)
+                    .show_inside(ui, |ui| {
+                        // Edit Message banner
+                        if let Some(ref orig) = self.pending_edit.clone() {
+                            let mut cancel_edit = false;
+                            Frame::new()
+                                .fill(p.input_bg)
+                                .stroke(Stroke::new(1.0_f32, p.warn_amber))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(
+                                                    "✏ Đang sửa tin nhắn (thu hồi bản cũ & gửi bản mới)",
+                                                )
+                                                .small()
+                                                .strong()
+                                                .color(p.warn_amber),
+                                            );
+                                            ui.label(
+                                                RichText::new(truncate_chars(&orig.content, 90))
+                                                    .small()
+                                                    .color(p.text_secondary),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui.small_button("✕").clicked() {
+                                                    cancel_edit = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(6.0);
+                            if cancel_edit {
+                                self.pending_edit = None;
+                                self.composer.clear();
+                            }
+                        }
+
+                        // Reply / Quote preview bar
+                        if let Some(ref q) = self.pending_reply.clone() {
+                            let mut cancel_reply = false;
+                            Frame::new()
+                                .fill(p.input_bg)
+                                .stroke(Stroke::new(1.0_f32, p.accent))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "↩ Đang trả lời {}",
+                                                    q.sender_name
+                                                ))
+                                                .small()
+                                                .strong()
+                                                .color(p.accent),
+                                            );
+                                            ui.label(
+                                                RichText::new(truncate_chars(&q.text, 90))
+                                                    .small()
+                                                    .color(p.text_secondary),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui.small_button("✕").clicked() {
+                                                    cancel_reply = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(6.0);
+                            if cancel_reply {
+                                self.pending_reply = None;
+                            }
+                        }
+
+                        // Pending Clipboard / Dropped Image Preview
+                        if let Some(ref staged) = self.pending_image {
+                            let mut send_staged = false;
+                            let mut clear_staged = false;
+                            Frame::new()
+                                .fill(p.input_bg)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if let Some(ref tex) = staged.preview_tex {
+                                            let sz = fit_size(tex.size_vec2(), Vec2::new(68.0, 68.0));
+                                            ui.add(
+                                                egui::Image::new((tex.id(), sz))
+                                                    .corner_radius(CornerRadius::same(6)),
+                                            );
+                                        }
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} ({}×{}, {})",
+                                                    staged.filename,
+                                                    staged.width,
+                                                    staged.height,
+                                                    format_bytes(staged.bytes.len() as i64)
+                                                ))
+                                                .strong(),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                let send_btn = Button::new(
+                                                    RichText::new("Gửi ảnh này")
+                                                        .color(Color32::WHITE)
+                                                        .strong(),
+                                                )
+                                                .fill(p.accent);
+                                                if ui.add(send_btn).clicked() {
+                                                    send_staged = true;
+                                                }
+                                                if ui.button("Hủy").clicked() {
+                                                    clear_staged = true;
+                                                }
+                                            });
+                                        });
+                                    });
+                                });
+                            ui.add_space(6.0);
+                            if send_staged {
+                                if let Some(img) = self.pending_image.take() {
+                                    let _ = self.worker.cmd_tx.send(UiCommand::SendImage {
+                                        thread_id: tid.clone(),
+                                        is_group,
+                                        bytes: img.bytes,
+                                        filename: img.filename,
+                                        width: img.width,
+                                        height: img.height,
+                                    });
+                                    self.force_scroll_bottom = true;
+                                }
+                            } else if clear_staged {
+                                self.pending_image = None;
+                            }
+                        }
+
+                        // Compact toolbar row (Emoji/Sticker Popover / Multi-Photo / Multi-File / Group Poll / Scroll-to-Bottom)
+                        ui.horizontal(|ui| {
+                            let emoji_btn = Button::new(RichText::new("😊 Emoji / Sticker").size(12.5))
+                                .fill(if self.show_emoji_picker {
+                                    p.sidebar_selected
+                                } else {
+                                    p.input_bg
+                                })
+                                .corner_radius(CornerRadius::same(6));
+                            let emoji_resp = ui
+                                .add(emoji_btn)
+                                .on_hover_text("Mở bảng Emoji màu & Sticker Zalo");
+                            self.emoji_btn_anchor = Some(emoji_resp.rect.left_top());
+                            if emoji_resp.clicked() {
+                                self.show_emoji_picker = !self.show_emoji_picker;
+                                if self.show_emoji_picker {
+                                    self.emoji_picker_just_opened = true;
+                                }
+                                self.msg_menu = None;
+                                if self.show_emoji_picker
+                                    && self.picker_tab == PickerTab::Sticker
+                                    && !self.sticker_initial_loaded
+                                {
+                                    self.trigger_sticker_search("Củ hành");
+                                }
+                            }
+
+                            if ui
+                                .add(
+                                    Button::new(RichText::new("📷 Ảnh").size(12.5))
+                                        .fill(p.input_bg)
+                                        .corner_radius(CornerRadius::same(6)),
+                                )
+                                .on_hover_text("Chọn một hoặc nhiều ảnh (hoặc Ctrl+V dán Clipboard)")
+                                .clicked()
+                            {
+                                if let Some(paths) = rfd::FileDialog::new()
+                                    .add_filter("Hình ảnh", &["png", "jpg", "jpeg", "webp", "gif"])
+                                    .pick_files()
+                                {
+                                    let single = paths.len() == 1;
+                                    for path in paths {
+                                        self.stage_or_send_path(ctx, path, &tid, is_group, single);
+                                    }
+                                }
+                            }
+                            if ui
+                                .add(
+                                    Button::new(RichText::new("📋 Dán ảnh").size(12.5))
+                                        .fill(p.input_bg)
+                                        .corner_radius(CornerRadius::same(6)),
+                                )
+                                .on_hover_text("Dán ảnh chụp màn hình hoặc tệp từ Clipboard (Ctrl+V)")
+                                .clicked()
+                            {
+                                let _ = self.try_paste_clipboard_media(ctx, &tid, is_group, true);
+                            }
+                            if ui
+                                .add(
+                                    Button::new(RichText::new("📎 Tệp").size(12.5))
+                                        .fill(p.input_bg)
+                                        .corner_radius(CornerRadius::same(6)),
+                                )
+                                .on_hover_text("Chọn một hoặc nhiều tệp (hoặc kéo thả vào cửa sổ)")
+                                .clicked()
+                            {
+                                if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                                    for path in paths {
+                                        let _ = self.worker.cmd_tx.send(UiCommand::SendFile {
+                                            thread_id: tid.clone(),
+                                            is_group,
+                                            path,
+                                        });
+                                    }
+                                }
+                            }
+                            if is_group
+                                && ui
+                                    .add(
+                                        Button::new(RichText::new("📊 Bình chọn").size(12.5))
+                                            .fill(p.input_bg)
+                                            .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .on_hover_text("Tạo bình chọn mới trong nhóm này")
+                                    .clicked()
+                            {
+                                self.poll_question.clear();
+                                self.poll_options = vec![String::new(), String::new()];
+                                self.poll_allow_multi = true;
+                                self.show_create_poll = true;
+                            }
+
+                            if !self.near_bottom {
+                                let jump_btn = Button::new(
+                                    RichText::new("⬇ Tin mới nhất")
+                                        .size(12.0)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(p.accent)
+                                .corner_radius(CornerRadius::same(12));
+                                if ui.add(jump_btn).clicked() {
+                                    self.force_scroll_bottom = true;
+                                    self.near_bottom = true;
+                                }
+                            }
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if let Some(ref err) = self.error_banner {
+                                    ui.label(RichText::new(err).small().color(p.badge_red));
+                                } else if let Some((who, exp)) = self.typing_peers.get(&tid) {
+                                    if *exp > Instant::now() {
+                                        let dots = match ((ui.input(|i| i.time) * 2.5) as usize) % 3 {
+                                            0 => ".",
+                                            1 => "..",
+                                            _ => "...",
+                                        };
+                                        let lbl = if is_group {
+                                            format!("✏ {who} đang soạn tin{dots}")
+                                        } else {
+                                            format!("✏ Đang soạn tin{dots}")
+                                        };
+                                        ui.label(
+                                            RichText::new(lbl)
+                                                .small()
+                                                .italics()
+                                                .strong()
+                                                .color(p.accent),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new(
+                                                "Ctrl+V dán ảnh • Enter gửi • Shift+Enter xuống dòng",
+                                            )
+                                            .small()
+                                            .color(p.text_muted),
+                                        );
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new(
+                                            "Ctrl+V dán ảnh • Enter gửi • Shift+Enter xuống dòng",
+                                        )
+                                        .small()
+                                        .color(p.text_muted),
+                                    );
+                                }
+                            });
+                        });
+
+                        ui.add_space(6.0);
+
+                        // Input row: multi-line box + Zalo Blue Send button
+                        let mut trigger_send = false;
+                        ui.horizontal(|ui| {
+                            let input_width = (ui.available_width() - 82.0).max(160.0);
+                            let enter_without_shift = ui.input_mut(|i| {
+                                !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, Key::Enter)
+                            });
+
+                            let edit_resp = Frame::new()
+                                .fill(p.input_bg)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        TextEdit::multiline(&mut self.composer)
+                                            .id(Id::new("chat_composer_input"))
+                                            .frame(false)
+                                            .desired_rows(1)
+                                            .desired_width(input_width - 20.0)
+                                            .hint_text(format!("Nhập tin nhắn tới {thread_title}...")),
+                                    )
+                                })
+                                .inner;
+
+                            // Outbound Typing Indicator: notify peer when user types (throttled 3.5s)
+                            if edit_resp.changed() && !self.composer.trim().is_empty() {
+                                let should_emit = match &self.last_typing_sent {
+                                    Some((last_tid, ts)) => {
+                                        last_tid != &tid
+                                            || ts.elapsed() >= Duration::from_millis(3500)
+                                    }
+                                    None => true,
+                                };
+                                if should_emit {
+                                    self.last_typing_sent = Some((tid.clone(), Instant::now()));
+                                    let _ = self.worker.cmd_tx.send(UiCommand::SendTyping {
+                                        thread_id: tid.clone(),
+                                        is_group,
+                                    });
+                                }
+                            }
+
+                            if enter_without_shift
+                                && self.composer.trim().is_empty()
+                                && self.pending_image.is_some()
+                            {
+                                if let Some(img) = self.pending_image.take() {
+                                    let _ = self.worker.cmd_tx.send(UiCommand::SendImage {
+                                        thread_id: tid.clone(),
+                                        is_group,
+                                        bytes: img.bytes,
+                                        filename: img.filename,
+                                        width: img.width,
+                                        height: img.height,
+                                    });
+                                    self.force_scroll_bottom = true;
+                                    self.near_bottom = true;
+                                }
+                            } else if enter_without_shift && edit_resp.has_focus() {
+                                trigger_send = true;
+                            }
+
+                            let can_send = !self.composer.trim().is_empty();
+                            let send_lbl = if self.pending_edit.is_some() {
+                                "Lưu sửa"
+                            } else {
+                                "Gửi"
+                            };
+                            let send_btn = Button::new(
+                                RichText::new(send_lbl)
+                                    .size(14.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(if can_send {
+                                if self.pending_edit.is_some() {
+                                    p.warn_amber
+                                } else {
+                                    p.accent
+                                }
+                            } else {
+                                p.text_muted
+                            })
+                            .corner_radius(CornerRadius::same(10))
+                            .min_size(Vec2::new(72.0, 34.0));
+
+                            if ui.add_enabled(can_send, send_btn).clicked() {
+                                trigger_send = true;
+                            }
+                        });
+
+                        if trigger_send && !self.composer.trim().is_empty() {
+                            let text = std::mem::take(&mut self.composer).trim().to_string();
+                            if let Some(orig) = self.pending_edit.take() {
+                                let _ = self.worker.cmd_tx.send(UiCommand::EditMessage {
+                                    thread_id: tid.clone(),
+                                    is_group,
+                                    old_msg_id: orig.msg_id,
+                                    old_cli_msg_id: orig.cli_msg_id,
+                                    new_text: text,
+                                });
+                            } else {
+                                let now = chrono::Utc::now().timestamp_millis();
+                                let local_id = format!("local_{now}");
+                                let display_text = if let Some(ref q) = self.pending_reply {
+                                    let short_q: String = q.text.chars().take(80).collect();
+                                    format!("↪ {}: \"{short_q}\"\n{text}", q.sender_name)
+                                } else {
+                                    text.clone()
+                                };
+                                self.pending_outbound.push(PendingOutbound {
+                                    local_id: local_id.clone(),
+                                    thread_id: tid.clone(),
+                                    content: display_text,
+                                    failed: false,
+                                });
+                                if let Some(quote) = self.pending_reply.take() {
+                                    let _ = self.worker.cmd_tx.send(UiCommand::SendReplyMessage {
+                                        local_id,
+                                        thread_id: tid.clone(),
+                                        is_group,
+                                        text,
+                                        quote,
+                                    });
+                                } else {
+                                    let _ = self.worker.cmd_tx.send(UiCommand::SendMessage {
+                                        local_id,
+                                        thread_id: tid.clone(),
+                                        is_group,
+                                        text,
+                                    });
+                                }
+                            }
+                            self.show_emoji_picker = false;
+                            self.force_scroll_bottom = true;
+                            self.near_bottom = true;
+                        }
+                    });
+
+                // Scrollable Chat Bubble Feed (Smart non-jumping scroll!)
+                let mut actions = BubbleActions::default();
+                let should_stick = self.force_scroll_bottom || self.near_bottom;
+
+                let scroll_out = egui::ScrollArea::vertical()
+                    .id_salt(("msg_scroll", &tid))
+                    .stick_to_bottom(should_stick)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        Frame::new()
+                            .inner_margin(Margin::symmetric(18, 14))
+                            .show(ui, |ui| {
+                                let pending_for_thread: Vec<PendingOutbound> = self
+                                    .pending_outbound
+                                    .iter()
+                                    .filter(|po| po.thread_id == tid)
+                                    .cloned()
+                                    .collect();
+
+                                if self.messages.is_empty() && pending_for_thread.is_empty() {
+                                    ui.add_space(60.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            RichText::new("Chưa có tin nhắn nào được lưu cục bộ.")
+                                                .color(p.text_secondary),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(
+                                                "Bấm '⬆ Tải thêm tin cũ' ở góc trên phải hoặc gửi tin nhắn mới.",
+                                            )
+                                            .small()
+                                            .color(p.text_muted),
+                                        );
+                                    });
+                                    return;
+                                }
+
+                                let avail_w = ui.available_width();
+                                let max_bubble_w = (avail_w * 0.68).clamp(220.0, 560.0);
+                                let mut prev_day_key: Option<(i32, u32, u32)> = None;
+                                let mut prev_sender: Option<String> = None;
+                                let msgs_snapshot = self.messages.clone();
+
+                                for msg in &msgs_snapshot {
+                                    if let Some(dt) = Local.timestamp_millis_opt(msg.ts_ms).single() {
+                                        let dk = (dt.year(), dt.month(), dt.day());
+                                        if prev_day_key != Some(dk) {
+                                            prev_day_key = Some(dk);
+                                            prev_sender = None;
+                                            draw_date_divider(
+                                                ui,
+                                                &format_date_divider(msg.ts_ms),
+                                                &p,
+                                            );
+                                        }
+                                    }
+
+                                    let same_sender_as_prev =
+                                        prev_sender.as_deref() == Some(msg.sender_id.as_str());
+                                    prev_sender = Some(msg.sender_id.clone());
+
+                                    let time_str = Local
+                                        .timestamp_millis_opt(msg.ts_ms)
+                                        .single()
+                                        .map(|dt| dt.format("%H:%M").to_string())
+                                        .unwrap_or_default();
+
+                                    let is_photo = is_photo_msg(msg);
+                                    let is_file = is_file_msg(msg);
+                                    let send_badge = if msg.is_self
+                                        && (self.acked_sent_ids.contains(&msg.msg_id)
+                                            || msg.msg_id.starts_with("local_"))
+                                    {
+                                        " ✓"
+                                    } else {
+                                        ""
+                                    };
+
+                                    ui.add_space(if same_sender_as_prev { 2.0 } else { 8.0 });
+
+                                    if msg.is_self {
+                                        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                                            let b_resp = Frame::new()
+                                                .fill(p.bubble_self_bg)
+                                                .stroke(Stroke::new(1.0_f32, p.bubble_self_border))
+                                                .corner_radius(CornerRadius::same(12))
+                                                .inner_margin(Margin::symmetric(12, 8))
+                                                .show(ui, |ui| {
+                                                    ui.set_max_width(max_bubble_w);
+                                                    ui.with_layout(
+                                                        Layout::top_down(Align::LEFT),
+                                                        |ui| {
+                                                            self.render_bubble_body(
+                                                                ui,
+                                                                msg,
+                                                                is_photo,
+                                                                is_file,
+                                                                &format!("{time_str}{send_badge}"),
+                                                                p.bubble_self_text,
+                                                                &mut actions,
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                            if let Some(ptr) = ui.input(|i| {
+                                                if i.pointer.secondary_clicked() {
+                                                    i.pointer.interact_pos()
+                                                } else {
+                                                    None
+                                                }
+                                            }) {
+                                                if b_resp.response.rect.contains(ptr) {
+                                                    actions.open_menu = Some((msg.clone(), ptr));
+                                                }
+                                            }
+                                            self.render_bubble_action_strip(ui, msg, &mut actions);
+                                        });
+                                    } else {
+                                        ui.horizontal_top(|ui| {
+                                            let (ava_box, _) = ui.allocate_exact_size(
+                                                Vec2::new(32.0, 32.0),
+                                                Sense::hover(),
+                                            );
+                                            if !same_sender_as_prev {
+                                                theme::draw_avatar(
+                                                    ui,
+                                                    ava_box.center(),
+                                                    15.0,
+                                                    &msg.sender_id,
+                                                    &msg.sender_name,
+                                                    false,
+                                                    self.avatars.peek(&msg.sender_id),
+                                                    p.chat_bg,
+                                                );
+                                            }
+                                            ui.add_space(4.0);
+                                            ui.vertical(|ui| {
+                                                if is_group && !same_sender_as_prev {
+                                                    ui.label(
+                                                        RichText::new(&msg.sender_name)
+                                                            .small()
+                                                            .strong()
+                                                            .color(theme::avatar_color_for(
+                                                                &msg.sender_id,
+                                                            )),
+                                                    );
+                                                    ui.add_space(2.0);
+                                                }
+                                                ui.horizontal_top(|ui| {
+                                                    let b_resp = Frame::new()
+                                                        .fill(p.bubble_other_bg)
+                                                        .stroke(Stroke::new(
+                                                            1.0_f32,
+                                                            p.bubble_other_border,
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(12))
+                                                        .inner_margin(Margin::symmetric(12, 8))
+                                                        .show(ui, |ui| {
+                                                            ui.set_max_width(max_bubble_w);
+                                                            ui.with_layout(
+                                                                Layout::top_down(Align::LEFT),
+                                                                |ui| {
+                                                                    self.render_bubble_body(
+                                                                        ui,
+                                                                        msg,
+                                                                        is_photo,
+                                                                        is_file,
+                                                                        &time_str,
+                                                                        p.bubble_other_text,
+                                                                        &mut actions,
+                                                                    );
+                                                                },
+                                                            );
+                                                        });
+                                                    if let Some(ptr) = ui.input(|i| {
+                                                        if i.pointer.secondary_clicked() {
+                                                            i.pointer.interact_pos()
+                                                        } else {
+                                                            None
+                                                        }
+                                                    }) {
+                                                        if b_resp.response.rect.contains(ptr) {
+                                                            actions.open_menu =
+                                                                Some((msg.clone(), ptr));
+                                                        }
+                                                    }
+                                                    self.render_bubble_action_strip(
+                                                        ui,
+                                                        msg,
+                                                        &mut actions,
+                                                    );
+                                                });
+                                            });
+                                        });
+                                    }
+                                }
+
+                                // Optimistic outbound messages currently in flight ("Đang gửi...")
+                                for po in &pending_for_thread {
+                                    ui.add_space(4.0);
+                                    let status_txt = if po.failed {
+                                        "✕ Gửi lỗi"
+                                    } else {
+                                        "⏳ Đang gửi…"
+                                    };
+                                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                                        Frame::new()
+                                            .fill(p.bubble_self_bg.gamma_multiply(0.85))
+                                            .stroke(Stroke::new(
+                                                1.0_f32,
+                                                if po.failed {
+                                                    p.badge_red
+                                                } else {
+                                                    p.bubble_self_border
+                                                },
+                                            ))
+                                            .corner_radius(CornerRadius::same(12))
+                                            .inner_margin(Margin::symmetric(12, 8))
+                                            .show(ui, |ui| {
+                                                ui.set_max_width(max_bubble_w);
+                                                ui.with_layout(
+                                                    Layout::top_down(Align::LEFT),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(&po.content)
+                                                                .color(p.bubble_self_text),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(status_txt)
+                                                                .size(10.5)
+                                                                .color(if po.failed {
+                                                                    p.badge_red
+                                                                } else {
+                                                                    p.text_muted
+                                                                }),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                    });
+                                }
+                            });
+                    });
+
+                // Update smart scroll position state
+                let max_offset =
+                    (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+                if self.force_scroll_bottom {
+                    self.force_scroll_bottom = false;
+                    self.near_bottom = true;
+                } else {
+                    self.near_bottom = (max_offset - scroll_out.state.offset.y) < 48.0;
+                }
+
+                // Dispatch collected bubble actions
+                if let Some((mh, url, title)) = actions.open_lightbox_key {
+                    self.open_lightbox_for(mh, url, title);
+                }
+                if let Some((media_hash, fallback_url, suggested)) = actions.save_file_req {
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name(&suggested)
+                        .save_file()
+                    {
+                        let _ = self.worker.cmd_tx.send(UiCommand::SaveAttachmentToPath {
+                            media_hash,
+                            fallback_url,
+                            dest_path: dest,
+                        });
+                    }
+                }
+                if let Some((media_hash, fallback_url, filename)) = actions.open_file_req {
+                    let _ = self.worker.cmd_tx.send(UiCommand::OpenAttachment {
+                        media_hash,
+                        fallback_url,
+                        filename,
+                    });
+                }
+                if let Some(q) = actions.reply_quote {
+                    self.pending_edit = None;
+                    self.pending_reply = Some(q);
+                    ctx.memory_mut(|m| m.request_focus(Id::new("chat_composer_input")));
+                }
+                if let Some((msg, pos)) = actions.open_menu {
+                    self.show_emoji_picker = false;
+                    self.msg_menu = Some((msg, tid.clone(), is_group, pos));
+                    self.msg_menu_just_opened = true;
+                }
+                if let Some(pid) = actions.refresh_poll_id {
+                    let _ = self.worker.cmd_tx.send(UiCommand::LoadPollDetail(pid));
+                }
+                if let Some((poll_id, option_ids)) = actions.vote_poll_req {
+                    let _ = self
+                        .worker
+                        .cmd_tx
+                        .send(UiCommand::VotePoll { poll_id, option_ids });
+                }
+            });
+    }
+
+    fn render_info_drawer(&mut self, ctx: &egui::Context, tid: &str) {
+        let p = self.palette;
+        let thread_meta = self.threads.iter().find(|t| t.id == tid).cloned();
+        let is_group = thread_meta.as_ref().map(|t| t.is_group).unwrap_or(false);
+        let is_pinned = thread_meta.as_ref().map(|t| t.is_pinned).unwrap_or(false);
+        let is_muted = thread_meta.as_ref().map(|t| t.is_muted).unwrap_or(false);
+        let title = thread_meta
+            .as_ref()
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| tid.to_string());
+
+        let drawer_frame = Frame::new()
+            .fill(p.sidebar_bg)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .inner_margin(Margin::symmetric(12, 12));
+
+        let mut open_lb: Option<(Option<String>, Option<String>, String)> = None;
+        let mut open_file: Option<(Option<String>, Option<String>, String)> = None;
+        let mut save_file: Option<(Option<String>, Option<String>, String)> = None;
+
+        egui::SidePanel::right("thread_info_drawer")
+            .exact_width(290.0)
+            .resizable(false)
+            .frame(drawer_frame)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Thông tin hội thoại")
+                            .size(15.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("✕").clicked() {
+                            self.show_info_drawer = false;
+                        }
+                    });
+                });
+                ui.separator();
+                ui.add_space(8.0);
+
+                ui.vertical_centered(|ui| {
+                    let (ava_r, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+                    theme::draw_avatar(
+                        ui,
+                        ava_r.center(),
+                        27.0,
+                        tid,
+                        &title,
+                        is_group,
+                        self.avatars.peek(tid),
+                        p.sidebar_bg,
+                    );
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(&title).size(15.0).strong());
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let pin_lbl = if is_pinned { "📌 Bỏ ghim" } else { "📌 Ghim" };
+                        if ui.button(pin_lbl).clicked() {
+                            let _ = self.worker.cmd_tx.send(UiCommand::SetThreadPinned {
+                                thread_id: tid.to_string(),
+                                pinned: !is_pinned,
+                            });
+                        }
+                        let mute_lbl = if is_muted {
+                            "🔔 Bật TB"
+                        } else {
+                            "🔕 Tắt TB"
+                        };
+                        if ui.button(mute_lbl).clicked() {
+                            let _ = self.worker.cmd_tx.send(UiCommand::SetThreadMuted {
+                                thread_id: tid.to_string(),
+                                muted: !is_muted,
+                            });
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    for (tab, label) in [
+                        (InfoDrawerTab::Photos, "Ảnh"),
+                        (InfoDrawerTab::Files, "Tệp"),
+                        (InfoDrawerTab::Links, "Link"),
+                    ] {
+                        let active = self.info_drawer_tab == tab;
+                        let btn = Button::new(RichText::new(label).size(12.5).color(if active {
+                            Color32::WHITE
+                        } else {
+                            p.text_secondary
+                        }))
+                        .fill(if active { p.accent } else { p.input_bg })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(12));
+                        if ui.add(btn).clicked() {
+                            self.info_drawer_tab = tab;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+
+                let items = self.thread_media.clone();
+                egui::ScrollArea::vertical()
+                    .id_salt("info_drawer_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.info_drawer_tab {
+                        InfoDrawerTab::Photos => {
+                            let photos: Vec<&MessageRecord> =
+                                items.iter().filter(|m| is_photo_msg(m)).collect();
+                            if photos.is_empty() {
+                                ui.label(
+                                    RichText::new("Chưa có ảnh nào trong hội thoại này.")
+                                        .small()
+                                        .color(p.text_muted),
+                                );
+                            } else {
+                                egui::Grid::new("drawer_photo_grid")
+                                    .num_columns(3)
+                                    .spacing(Vec2::splat(6.0))
+                                    .show(ui, |ui| {
+                                        for (idx, m) in photos.iter().enumerate() {
+                                            if let Some(ref th) = m.thumb_hash {
+                                                if let Some(tex) = self.textures.get(th) {
+                                                    let resp = ui.add(
+                                                        egui::Image::new((
+                                                            tex.id(),
+                                                            Vec2::splat(80.0),
+                                                        ))
+                                                        .sense(Sense::click())
+                                                        .corner_radius(CornerRadius::same(6)),
+                                                    );
+                                                    if resp.clicked() {
+                                                        open_lb = Some((
+                                                            m.media_hash.clone(),
+                                                            m.media_url.clone(),
+                                                            m.media_filename
+                                                                .clone()
+                                                                .unwrap_or_else(|| {
+                                                                    "image.jpg".into()
+                                                                }),
+                                                        ));
+                                                    }
+                                                } else {
+                                                    if self.textures.mark_requested(th) {
+                                                        let _ = self.worker.cmd_tx.send(
+                                                            UiCommand::RequestThumbnail(th.clone()),
+                                                        );
+                                                    }
+                                                    let _ = ui.allocate_exact_size(
+                                                        Vec2::splat(80.0),
+                                                        Sense::hover(),
+                                                    );
+                                                }
+                                            } else if ui
+                                                .add_sized(Vec2::splat(80.0), Button::new("📷"))
+                                                .clicked()
+                                            {
+                                                open_lb = Some((
+                                                    m.media_hash.clone(),
+                                                    m.media_url.clone(),
+                                                    "image.jpg".into(),
+                                                ));
+                                            }
+                                            if idx % 3 == 2 {
+                                                ui.end_row();
+                                            }
+                                        }
+                                    });
+                            }
+                        }
+                        InfoDrawerTab::Files => {
+                            let files: Vec<&MessageRecord> =
+                                items.iter().filter(|m| is_file_msg(m)).collect();
+                            if files.is_empty() {
+                                ui.label(
+                                    RichText::new("Chưa có tệp nào trong hội thoại này.")
+                                        .small()
+                                        .color(p.text_muted),
+                                );
+                            } else {
+                                for m in files {
+                                    let fname = m
+                                        .media_filename
+                                        .clone()
+                                        .unwrap_or_else(|| m.content.clone());
+                                    let (ext, col) = theme::file_ext_badge(&fname);
+                                    Frame::new()
+                                        .fill(p.input_bg)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let (br, _) = ui.allocate_exact_size(
+                                                    Vec2::new(32.0, 32.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    br,
+                                                    CornerRadius::same(6),
+                                                    col,
+                                                );
+                                                ui.painter().text(
+                                                    br.center(),
+                                                    Align2::CENTER_CENTER,
+                                                    ext,
+                                                    egui::FontId::proportional(10.0),
+                                                    Color32::WHITE,
+                                                );
+                                                ui.vertical(|ui| {
+                                                    ui.label(
+                                                        RichText::new(truncate_chars(&fname, 24))
+                                                            .small()
+                                                            .strong(),
+                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        if ui.small_button("Mở").clicked() {
+                                                            open_file = Some((
+                                                                m.media_hash.clone(),
+                                                                m.media_url.clone(),
+                                                                fname.clone(),
+                                                            ));
+                                                        }
+                                                        if ui.small_button("Lưu").clicked() {
+                                                            save_file = Some((
+                                                                m.media_hash.clone(),
+                                                                m.media_url.clone(),
+                                                                fname.clone(),
+                                                            ));
+                                                        }
+                                                    });
+                                                });
+                                            });
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                            }
+                        }
+                        InfoDrawerTab::Links => {
+                            let mut links: Vec<String> = Vec::new();
+                            for m in &items {
+                                for u in extract_urls(&m.content) {
+                                    if !links.contains(&u) {
+                                        links.push(u);
+                                    }
+                                }
+                            }
+                            if links.is_empty() {
+                                ui.label(
+                                    RichText::new("Chưa có liên kết nào trong hội thoại này.")
+                                        .small()
+                                        .color(p.text_muted),
+                                );
+                            } else {
+                                for url in links {
+                                    if ui
+                                        .link(
+                                            RichText::new(truncate_chars(&url, 38))
+                                                .small()
+                                                .color(p.accent),
+                                        )
+                                        .on_hover_text(&url)
+                                        .clicked()
+                                    {
+                                        ctx.open_url(OpenUrl::new_tab(url));
+                                    }
+                                    ui.add_space(4.0);
+                                }
+                            }
+                        }
+                    });
+            });
+
+        if let Some((mh, url, title)) = open_lb {
+            self.open_lightbox_for(mh, url, title);
+        }
+        if let Some((media_hash, fallback_url, filename)) = open_file {
+            let _ = self.worker.cmd_tx.send(UiCommand::OpenAttachment {
+                media_hash,
+                fallback_url,
+                filename,
+            });
+        }
+        if let Some((media_hash, fallback_url, suggested)) = save_file {
+            if let Some(dest) = rfd::FileDialog::new()
+                .set_file_name(&suggested)
+                .save_file()
+            {
+                let _ = self.worker.cmd_tx.send(UiCommand::SaveAttachmentToPath {
+                    media_hash,
+                    fallback_url,
+                    dest_path: dest,
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_bubble_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        msg: &MessageRecord,
+        is_photo: bool,
+        is_file: bool,
+        time_str: &str,
+        text_color: Color32,
+        actions: &mut BubbleActions,
+    ) {
+        let p = self.palette;
+        let is_video = msg.msg_type == "chat.video.msg" || msg.msg_type.contains("video");
+        let is_sticker = msg.msg_type == "chat.sticker";
+        let is_poll = msg.msg_type == "group.poll"
+            || msg
+                .media_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("poll://"));
+
+        if is_poll {
+            self.render_poll_card(ui, msg, text_color, actions);
+        } else if is_sticker {
+            if let Some(ref th) = msg.thumb_hash {
+                if let Some(tex) = self.textures.get(th) {
+                    let disp = fit_size(tex.size_vec2(), Vec2::new(132.0, 132.0));
+                    ui.image((tex.id(), disp));
+                } else {
+                    if self.textures.mark_requested(th) {
+                        let _ = self
+                            .worker
+                            .cmd_tx
+                            .send(UiCommand::RequestThumbnail(th.clone()));
+                    }
+                    ui.label(RichText::new("[Sticker]").color(text_color));
+                }
+            } else {
+                ui.label(RichText::new("[Sticker Zalo]").color(text_color));
+            }
+        } else if is_photo {
+            let best_url = msg
+                .media_url
+                .clone()
+                .or_else(|| msg.media_thumb_url.clone());
+            if let Some(ref th) = msg.thumb_hash {
+                if let Some(tex) = self.textures.get(th) {
+                    let disp = fit_size(tex.size_vec2(), Vec2::new(280.0, 260.0));
+                    let click_resp = ui
+                        .add(egui::ImageButton::new((tex.id(), disp)).frame(false))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Bấm để phóng to / xem ảnh gốc");
+                    if click_resp.clicked() {
+                        actions.open_lightbox_key = Some((
+                            msg.media_hash.clone(),
+                            best_url.clone(),
+                            msg.media_filename
+                                .clone()
+                                .unwrap_or_else(|| "image.jpg".into()),
+                        ));
+                    }
+                } else {
+                    if self.textures.mark_requested(th) {
+                        let _ = self
+                            .worker
+                            .cmd_tx
+                            .send(UiCommand::RequestThumbnail(th.clone()));
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Đang hiển thị ảnh...")
+                                .small()
+                                .color(text_color.gamma_multiply(0.75)),
+                        );
+                        if (msg.media_hash.is_some() || best_url.is_some())
+                            && ui.small_button("Xem ảnh gốc").clicked()
+                        {
+                            actions.open_lightbox_key = Some((
+                                msg.media_hash.clone(),
+                                best_url.clone(),
+                                msg.media_filename
+                                    .clone()
+                                    .unwrap_or_else(|| "image.jpg".into()),
+                            ));
+                        }
+                    });
+                }
+            } else if msg.media_hash.is_some() || best_url.is_some() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("📷 Hình ảnh").color(text_color));
+                    if ui.small_button("Xem ảnh gốc").clicked() {
+                        actions.open_lightbox_key = Some((
+                            msg.media_hash.clone(),
+                            best_url.clone(),
+                            msg.media_filename
+                                .clone()
+                                .unwrap_or_else(|| "image.jpg".into()),
+                        ));
+                    }
+                });
+            } else {
+                ui.label(RichText::new("📷 [Hình ảnh]").color(text_color));
+            }
+            let trimmed = msg.content.trim();
+            if !trimmed.is_empty() && trimmed != "[Hình ảnh]" && trimmed != "[Ảnh GIF]" {
+                ui.add_space(4.0);
+                self.render_bubble_text_with_quote(ui, trimmed, msg.is_self, text_color);
+            }
+        } else if is_video {
+            let fname = msg
+                .media_filename
+                .clone()
+                .unwrap_or_else(|| "video.mp4".into());
+            let sz_label = msg
+                .media_size_bytes
+                .map(format_bytes)
+                .unwrap_or_else(|| msg.content.clone());
+
+            let poster_size = if let Some(ref th) = msg.thumb_hash {
+                if let Some(tex) = self.textures.get(th) {
+                    fit_size(tex.size_vec2(), Vec2::new(260.0, 190.0))
+                } else {
+                    if self.textures.mark_requested(th) {
+                        let _ = self
+                            .worker
+                            .cmd_tx
+                            .send(UiCommand::RequestThumbnail(th.clone()));
+                    }
+                    Vec2::new(240.0, 138.0)
+                }
+            } else {
+                Vec2::new(240.0, 138.0)
+            };
+
+            let (vrect, vclick) = ui.allocate_exact_size(poster_size, Sense::click());
+            let vclick = vclick
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Bấm để tải & phát video");
+            if let Some(ref th) = msg.thumb_hash {
+                if let Some(tex) = self.textures.peek(th) {
+                    ui.painter().image(
+                        tex.id(),
+                        vrect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    ui.painter()
+                        .rect_filled(vrect, CornerRadius::same(8), Color32::from_rgb(24, 32, 46));
+                }
+            } else {
+                ui.painter()
+                    .rect_filled(vrect, CornerRadius::same(8), Color32::from_rgb(24, 32, 46));
+            }
+            theme::draw_play_overlay(ui, vrect);
+
+            if vclick.clicked() {
+                actions.open_file_req =
+                    Some((msg.media_hash.clone(), msg.media_url.clone(), fname.clone()));
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{} ({})", msg.content, sz_label))
+                        .small()
+                        .color(text_color.gamma_multiply(0.85)),
+                );
+                if ui.small_button("Phát").clicked() {
+                    actions.open_file_req =
+                        Some((msg.media_hash.clone(), msg.media_url.clone(), fname.clone()));
+                }
+                if ui.small_button("Lưu").clicked() {
+                    actions.save_file_req =
+                        Some((msg.media_hash.clone(), msg.media_url.clone(), fname));
+                }
+            });
+        } else if is_file {
+            let fname = msg
+                .media_filename
+                .clone()
+                .unwrap_or_else(|| msg.content.clone());
+            let sz_label = msg.media_size_bytes.map(format_bytes).unwrap_or_else(|| {
+                if msg.msg_type == "chat.voice" {
+                    msg.content.clone()
+                } else {
+                    "Tệp đính kèm".into()
+                }
+            });
+            let (ext_label, ext_color) = theme::file_ext_badge(&fname);
+
+            ui.horizontal(|ui| {
+                let (badge_r, _) = ui.allocate_exact_size(Vec2::new(42.0, 42.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(badge_r, CornerRadius::same(8), ext_color);
+                ui.painter().text(
+                    badge_r.center(),
+                    Align2::CENTER_CENTER,
+                    ext_label,
+                    egui::FontId::proportional(11.5),
+                    Color32::WHITE,
+                );
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(truncate_chars(&fname, 36))
+                            .strong()
+                            .color(text_color),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&sz_label)
+                                .small()
+                                .color(text_color.gamma_multiply(0.7)),
+                        );
+                        if ui.small_button("Mở").clicked() {
+                            actions.open_file_req =
+                                Some((msg.media_hash.clone(), msg.media_url.clone(), fname.clone()));
+                        }
+                        if ui.small_button("Lưu").clicked() {
+                            actions.save_file_req =
+                                Some((msg.media_hash.clone(), msg.media_url.clone(), fname));
+                        }
+                    });
+                });
+            });
+        } else {
+            self.render_bubble_text_with_quote(ui, &msg.content, msg.is_self, text_color);
+        }
+
+        if msg.is_recalled {
+            ui.label(
+                RichText::new("[Đã thu hồi — Anti-Recall lưu bản gốc]")
+                    .italics()
+                    .size(11.0)
+                    .color(p.warn_amber),
+            );
+        }
+
+        // Colorful reaction pills with full-color Twemoji PNGs
+        if let Some(ref rjson) = msg.reactions_json {
+            if let Ok(map) = serde_json::from_str::<HashMap<String, i64>>(rjson) {
+                if !map.is_empty() {
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let mut keys: Vec<String> = map.keys().cloned().collect();
+                        keys.sort();
+                        for k in keys {
+                            let count = map[&k];
+                            if count <= 0 {
+                                continue;
+                            }
+                            let (glyph, col) = theme::reaction_style(&k);
+                            let cp = emoji::reaction_to_codepoint(&k);
+                            self.ensure_emoji_requested(cp);
+                            Frame::new()
+                                .fill(col.gamma_multiply(0.18))
+                                .stroke(Stroke::new(1.0_f32, col.gamma_multiply(0.55)))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        if let Some(tex) = self.emoji_textures.get(cp) {
+                                            ui.image((tex.id(), Vec2::splat(14.0)));
+                                            ui.label(
+                                                RichText::new(format!("{count}"))
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(col),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                RichText::new(format!("{glyph} {count}"))
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(col),
+                                            );
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                }
+            }
+        }
+
+        ui.add_space(2.0);
+        let ts_color = if msg.is_self && p.dark {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 185)
+        } else {
+            p.text_muted
+        };
+        ui.label(RichText::new(time_str).size(10.5).color(ts_color));
+    }
+
+    fn render_bubble_action_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        msg: &MessageRecord,
+        actions: &mut BubbleActions,
+    ) {
+        let p = self.palette;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let reply_btn = Button::new(RichText::new("↩").size(12.5).color(p.text_muted))
+                .fill(Color32::TRANSPARENT)
+                .frame(false);
+            if ui
+                .add(reply_btn)
+                .on_hover_text("Trả lời tin nhắn này")
+                .clicked()
+            {
+                actions.reply_quote = Some(QuoteRef {
+                    msg_id: msg.msg_id.clone(),
+                    sender_id: msg.sender_id.clone(),
+                    sender_name: msg.sender_name.clone(),
+                    text: msg.content.clone(),
+                    ts_ms: msg.ts_ms,
+                });
+            }
+
+            let more_btn = Button::new(RichText::new("⋯").size(13.5).color(p.text_muted))
+                .fill(Color32::TRANSPARENT)
+                .frame(false);
+            let more_resp = ui
+                .add(more_btn)
+                .on_hover_text("Thêm thao tác (hoặc chuột phải vào tin nhắn)");
+            if more_resp.clicked() {
+                actions.open_menu = Some((msg.clone(), more_resp.rect.left_bottom()));
+            }
+        });
+    }
+
+    /// Sleek Zalo PC-style floating Popover for Color Twemoji (categorized 8-col grid)
+    /// & Zalo Stickers (Củ hành instant pack + keyword search 4-col grid).
+    fn render_emoji_sticker_popover(&mut self, ctx: &egui::Context) {
+        if !self.show_emoji_picker {
+            return;
+        }
+        let Some(tid) = self.selected_thread.clone() else {
+            self.show_emoji_picker = false;
+            return;
+        };
+        let is_group = self
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .map(|t| t.is_group)
+            .unwrap_or(false);
+        let p = self.palette;
+
+        let pop_w = 368.0_f32;
+        let pop_h = 360.0_f32;
+        let screen = ctx.screen_rect();
+        let anchor = self
+            .emoji_btn_anchor
+            .unwrap_or_else(|| Pos2::new(screen.center().x - pop_w * 0.5, screen.max.y - 120.0));
+        let pos_x = anchor.x.clamp(screen.min.x + 12.0, (screen.max.x - pop_w - 12.0).max(12.0));
+        let pos_y = (anchor.y - pop_h - 10.0).clamp(screen.min.y + 12.0, (screen.max.y - pop_h - 12.0).max(12.0));
+
+        let mut sticker_search_req: Option<String> = None;
+        let mut sticker_send_req: Option<StickerPreview> = None;
+        let mut close_it = false;
+
+        let area_resp = egui::Area::new(Id::new("emoji_sticker_popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(pos_x, pos_y))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(p.surface_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(14))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if p.dark { 150 } else { 55 }),
+                    })
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 24.0);
+                        ui.set_height(pop_h - 24.0);
+
+                        // Top segmented tabs: Emoji màu | Sticker Zalo
+                        ui.horizontal(|ui| {
+                            for (tab, lbl) in [
+                                (PickerTab::Emoji, "😊 Emoji màu"),
+                                (PickerTab::Sticker, "✨ Sticker Zalo"),
+                            ] {
+                                let active = self.picker_tab == tab;
+                                let btn = Button::new(
+                                    RichText::new(lbl).size(13.0).strong().color(if active {
+                                        Color32::WHITE
+                                    } else {
+                                        p.text_primary
+                                    }),
+                                )
+                                .fill(if active { p.accent } else { p.input_bg })
+                                .corner_radius(CornerRadius::same(10));
+                                if ui.add(btn).clicked() {
+                                    self.picker_tab = tab;
+                                    if tab == PickerTab::Sticker && !self.sticker_initial_loaded {
+                                        sticker_search_req = Some("Củ hành".into());
+                                    }
+                                }
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("✕").clicked() {
+                                    close_it = true;
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        match self.picker_tab {
+                            PickerTab::Emoji => {
+                                // Category pill row
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for (cat, lbl) in [
+                                        (EmojiCategory::Faces, "Mặt cười"),
+                                        (EmojiCategory::Gestures, "Cử chỉ"),
+                                        (EmojiCategory::Hearts, "Cảm xúc"),
+                                        (EmojiCategory::Objects, "Biểu tượng"),
+                                    ] {
+                                        let active = self.emoji_category == cat;
+                                        let btn = Button::new(RichText::new(lbl).small().color(
+                                            if active {
+                                                Color32::WHITE
+                                            } else {
+                                                p.text_secondary
+                                            },
+                                        ))
+                                        .fill(if active { p.accent } else { p.input_bg })
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(12));
+                                        if ui.add(btn).clicked() {
+                                            self.emoji_category = cat;
+                                        }
+                                    }
+                                });
+                                ui.add_space(8.0);
+
+                                // Compact 8-column scrollable grid of 38x38 hover tiles with 26x26 color Twemoji
+                                let list = self.emoji_category.emojis();
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("emoji_grid_scroll", self.emoji_category as u8))
+                                    .max_height(246.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        egui::Grid::new("emoji_popover_grid")
+                                            .num_columns(8)
+                                            .spacing(Vec2::splat(4.0))
+                                            .show(ui, |ui| {
+                                                for (idx, &em) in list.iter().enumerate() {
+                                                    let (tile_rect, resp) = ui.allocate_exact_size(
+                                                        Vec2::splat(38.0),
+                                                        Sense::click(),
+                                                    );
+                                                    let resp = resp
+                                                        .on_hover_cursor(CursorIcon::PointingHand);
+                                                    if resp.hovered() {
+                                                        ui.painter().rect_filled(
+                                                            tile_rect,
+                                                            CornerRadius::same(8),
+                                                            p.sidebar_hover,
+                                                        );
+                                                    }
+                                                    let mut drew_png = false;
+                                                    if let Some(cp) =
+                                                        emoji::emoji_to_twemoji_codepoint(em)
+                                                    {
+                                                        self.ensure_emoji_requested(&cp);
+                                                        if let Some(tex) =
+                                                            self.emoji_textures.get(&cp)
+                                                        {
+                                                            let img_rect = Rect::from_center_size(
+                                                                tile_rect.center(),
+                                                                Vec2::splat(26.0),
+                                                            );
+                                                            ui.painter().image(
+                                                                tex.id(),
+                                                                img_rect,
+                                                                Rect::from_min_max(
+                                                                    Pos2::ZERO,
+                                                                    Pos2::new(1.0, 1.0),
+                                                                ),
+                                                                Color32::WHITE,
+                                                            );
+                                                            drew_png = true;
+                                                        }
+                                                    }
+                                                    if !drew_png {
+                                                        ui.painter().text(
+                                                            tile_rect.center(),
+                                                            Align2::CENTER_CENTER,
+                                                            em,
+                                                            egui::FontId::proportional(20.0),
+                                                            p.text_primary,
+                                                        );
+                                                    }
+                                                    if resp.clicked() {
+                                                        self.composer.push_str(em);
+                                                    }
+                                                    if idx % 8 == 7 {
+                                                        ui.end_row();
+                                                    }
+                                                }
+                                            });
+                                    });
+                            }
+                            PickerTab::Sticker => {
+                                // Search input row
+                                ui.horizontal(|ui| {
+                                    let edit = ui.add(
+                                        TextEdit::singleline(&mut self.sticker_query)
+                                            .desired_width((ui.available_width() - 56.0).max(160.0))
+                                            .hint_text("Tìm sticker Zalo (vd: haha, yêu)..."),
+                                    );
+                                    let enter_pressed = edit.lost_focus()
+                                        && ui.input(|i| i.key_pressed(Key::Enter));
+                                    if ui
+                                        .add(
+                                            Button::new(RichText::new("Tìm").color(Color32::WHITE))
+                                                .fill(p.accent),
+                                        )
+                                        .clicked()
+                                        || enter_pressed
+                                    {
+                                        sticker_search_req = Some(self.sticker_query.clone());
+                                    }
+                                });
+                                ui.add_space(5.0);
+
+                                // Quick keyword chips
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                    for &kw in STICKER_QUICK_KEYWORDS {
+                                        let active = self
+                                            .sticker_query
+                                            .eq_ignore_ascii_case(kw);
+                                        let btn = Button::new(RichText::new(kw).small().color(
+                                            if active {
+                                                Color32::WHITE
+                                            } else {
+                                                p.text_secondary
+                                            },
+                                        ))
+                                        .fill(if active { p.accent } else { p.input_bg })
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(10));
+                                        if ui.add(btn).clicked() {
+                                            sticker_search_req = Some(kw.to_string());
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+
+                                if self.sticker_loading {
+                                    ui.vertical_centered(|ui| {
+                                        ui.add_space(40.0);
+                                        ui.label(
+                                            RichText::new("Đang tải sticker Zalo...")
+                                                .small()
+                                                .color(p.text_muted),
+                                        );
+                                    });
+                                } else if self.sticker_results.is_empty() {
+                                    ui.vertical_centered(|ui| {
+                                        ui.add_space(40.0);
+                                        if ui.button("Tải bộ Sticker Củ Hành").clicked() {
+                                            sticker_search_req = Some("Củ hành".into());
+                                        }
+                                    });
+                                } else {
+                                    let snapshot = self.sticker_results.clone();
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("sticker_popover_grid_scroll")
+                                        .max_height(206.0)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            egui::Grid::new("sticker_popover_grid")
+                                                .num_columns(4)
+                                                .spacing(Vec2::splat(6.0))
+                                                .show(ui, |ui| {
+                                                    for (idx, item) in snapshot.into_iter().enumerate() {
+                                                        let (tile_rect, resp) = ui
+                                                            .allocate_exact_size(
+                                                                Vec2::splat(78.0),
+                                                                Sense::click(),
+                                                            );
+                                                        let resp = resp
+                                                            .on_hover_cursor(
+                                                                CursorIcon::PointingHand,
+                                                            )
+                                                            .on_hover_text("Bấm để gửi sticker");
+                                                        let tile_bg = if resp.hovered() {
+                                                            p.sidebar_hover
+                                                        } else {
+                                                            p.input_bg.gamma_multiply(0.55)
+                                                        };
+                                                        ui.painter().rect_filled(
+                                                            tile_rect,
+                                                            CornerRadius::same(10),
+                                                            tile_bg,
+                                                        );
+                                                        if let Some(ref th) = item.thumb_hash {
+                                                            if let Some(tex) = self.textures.get(th) {
+                                                                let sz = fit_size(
+                                                                    tex.size_vec2(),
+                                                                    Vec2::splat(68.0),
+                                                                );
+                                                                let img_rect =
+                                                                    Rect::from_center_size(
+                                                                        tile_rect.center(),
+                                                                        sz,
+                                                                    );
+                                                                ui.painter().image(
+                                                                    tex.id(),
+                                                                    img_rect,
+                                                                    Rect::from_min_max(
+                                                                        Pos2::ZERO,
+                                                                        Pos2::new(1.0, 1.0),
+                                                                    ),
+                                                                    Color32::WHITE,
+                                                                );
+                                                            } else {
+                                                                if self.textures.mark_requested(th) {
+                                                                    let _ = self.worker.cmd_tx.send(
+                                                                        UiCommand::RequestThumbnail(
+                                                                            th.clone(),
+                                                                        ),
+                                                                    );
+                                                                }
+                                                                ui.painter().text(
+                                                                    tile_rect.center(),
+                                                                    Align2::CENTER_CENTER,
+                                                                    "…",
+                                                                    egui::FontId::proportional(14.0),
+                                                                    p.text_muted,
+                                                                );
+                                                            }
+                                                        } else {
+                                                            ui.painter().text(
+                                                                tile_rect.center(),
+                                                                Align2::CENTER_CENTER,
+                                                                format!("#{}", item.info.id),
+                                                                egui::FontId::proportional(11.0),
+                                                                p.text_muted,
+                                                            );
+                                                        }
+                                                        if resp.clicked() {
+                                                            sticker_send_req = Some(item);
+                                                        }
+                                                        if idx % 4 == 3 {
+                                                            ui.end_row();
+                                                        }
+                                                    }
+                                                });
+                                        });
+                                }
+                            }
+                        }
+                    });
+            });
+
+        // Click outside popover closes it cleanly (skip the frame it just opened)
+        if self.emoji_picker_just_opened {
+            self.emoji_picker_just_opened = false;
+        } else if let Some(ptr) = ctx.input(|i| {
+            if i.pointer.primary_clicked() {
+                i.pointer.interact_pos()
+            } else {
+                None
+            }
+        }) {
+            let on_toggle_btn = self.emoji_btn_anchor.is_some_and(|a| {
+                Rect::from_min_size(a, Vec2::new(130.0, 32.0)).contains(ptr)
+            });
+            if !area_resp.response.rect.contains(ptr) && !on_toggle_btn {
+                close_it = true;
+            }
+        }
+
+        if let Some(kw) = sticker_search_req {
+            self.trigger_sticker_search(&kw);
+        }
+        if let Some(item) = sticker_send_req {
+            let _ = self.worker.cmd_tx.send(UiCommand::SendSticker {
+                thread_id: tid,
+                is_group,
+                sticker: item.info,
+                thumb_hash: item.thumb_hash,
+            });
+            self.show_emoji_picker = false;
+            self.force_scroll_bottom = true;
+            self.near_bottom = true;
+        }
+        if close_it {
+            self.show_emoji_picker = false;
+        }
+    }
+
+    /// Full Zalo PC floating Context Menu for any message bubble (triggered via Right-Click OR `⋯` button).
+    fn render_msg_context_menu(&mut self, ctx: &egui::Context) {
+        let Some((msg, tid, is_group, raw_pos)) = self.msg_menu.clone() else {
+            return;
+        };
+        let p = self.palette;
+        let is_photo = is_photo_msg(&msg);
+        let is_file = is_file_msg(&msg);
+        let is_video = msg.msg_type == "chat.video.msg" || msg.msg_type.contains("video");
+        let is_sticker = msg.msg_type == "chat.sticker";
+        let urls = extract_urls(&msg.content);
+        let can_edit = msg.is_self
+            && !msg.is_recalled
+            && !is_photo
+            && !is_file
+            && !is_video
+            && !is_sticker
+            && !msg.content.trim().is_empty()
+            && !msg.msg_id.starts_with("local_");
+
+        let menu_w = 248.0_f32;
+        let est_h = 340.0_f32;
+        let screen = ctx.screen_rect();
+        let pos_x = raw_pos
+            .x
+            .clamp(screen.min.x + 8.0, (screen.max.x - menu_w - 8.0).max(8.0));
+        let pos_y = raw_pos
+            .y
+            .clamp(screen.min.y + 8.0, (screen.max.y - est_h - 8.0).max(8.0));
+
+        let mut close_menu = false;
+        let area_resp = egui::Area::new(Id::new("zalo_msg_context_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(pos_x, pos_y))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(p.surface_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(12))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if p.dark { 150 } else { 55 }),
+                    })
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(menu_w - 16.0);
+
+                        // Row 1: Full-color 6 Zalo Twemoji reactions
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for r in ZALO_REACTIONS {
+                                let cp = emoji::reaction_to_codepoint(r.key);
+                                self.ensure_emoji_requested(cp);
+                                let (tile, resp) =
+                                    ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                                let resp = resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(r.label);
+                                if resp.hovered() {
+                                    ui.painter().circle_filled(
+                                        tile.center(),
+                                        15.0,
+                                        p.sidebar_hover,
+                                    );
+                                }
+                                if let Some(tex) = self.emoji_textures.get(cp) {
+                                    let ir =
+                                        Rect::from_center_size(tile.center(), Vec2::splat(22.0));
+                                    ui.painter().image(
+                                        tex.id(),
+                                        ir,
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                } else {
+                                    let (glyph, col) = theme::reaction_style(r.key);
+                                    ui.painter().text(
+                                        tile.center(),
+                                        Align2::CENTER_CENTER,
+                                        glyph,
+                                        egui::FontId::proportional(16.0),
+                                        col,
+                                    );
+                                }
+                                if resp.clicked() {
+                                    let _ = self.worker.cmd_tx.send(UiCommand::SendReaction {
+                                        thread_id: tid.clone(),
+                                        is_group,
+                                        msg_id: msg.msg_id.clone(),
+                                        cli_msg_id: msg.cli_msg_id.clone(),
+                                        reaction_key: r.key.to_string(),
+                                    });
+                                    close_menu = true;
+                                }
+                            }
+                        });
+                        ui.separator();
+
+                        let menu_item = |ui: &mut egui::Ui, label: &str, color: Color32| -> bool {
+                            let btn = Button::new(RichText::new(label).size(13.0).color(color))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .min_size(Vec2::new(ui.available_width(), 28.0));
+                            ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
+                                ui.add(btn).clicked()
+                            })
+                            .inner
+                        };
+
+                        if menu_item(ui, "↩  Trả lời tin nhắn", p.text_primary) {
+                            self.pending_edit = None;
+                            self.pending_reply = Some(QuoteRef {
+                                msg_id: msg.msg_id.clone(),
+                                sender_id: msg.sender_id.clone(),
+                                sender_name: msg.sender_name.clone(),
+                                text: msg.content.clone(),
+                                ts_ms: msg.ts_ms,
+                            });
+                            ctx.memory_mut(|m| m.request_focus(Id::new("chat_composer_input")));
+                            close_menu = true;
+                        }
+                        if menu_item(ui, "↪  Chuyển tiếp...", p.text_primary) {
+                            self.forward_modal_msg = Some(msg.clone());
+                            self.forward_search.clear();
+                            close_menu = true;
+                        }
+                        if !msg.content.trim().is_empty()
+                            && menu_item(ui, "📋  Sao chép nội dung", p.text_primary)
+                        {
+                            ctx.copy_text(msg.content.clone());
+                            self.status_banner = "Đã sao chép nội dung tin nhắn.".into();
+                            close_menu = true;
+                        }
+                        if is_photo
+                            && menu_item(ui, "🖼  Sao chép hình ảnh", p.text_primary)
+                        {
+                            let _ = self.worker.cmd_tx.send(UiCommand::CopyImageToClipboard {
+                                media_hash: msg.media_hash.clone(),
+                                fallback_url: msg
+                                    .media_url
+                                    .clone()
+                                    .or_else(|| msg.media_thumb_url.clone()),
+                            });
+                            close_menu = true;
+                        }
+                        if let Some(first_url) = urls.first() {
+                            if menu_item(ui, "🌐  Mở liên kết trong trình duyệt", p.accent) {
+                                ctx.open_url(OpenUrl::new_tab(first_url.clone()));
+                                close_menu = true;
+                            }
+                            if menu_item(ui, "🔗  Sao chép liên kết", p.text_primary) {
+                                ctx.copy_text(first_url.clone());
+                                self.status_banner = "Đã sao chép liên kết.".into();
+                                close_menu = true;
+                            }
+                        }
+                        if menu_item(ui, "📌  Ghim tin nhắn", p.text_primary) {
+                            let _ = self.worker.cmd_tx.send(UiCommand::PinMessage {
+                                thread_id: tid.clone(),
+                                is_group,
+                                msg: Box::new(msg.clone()),
+                            });
+                            close_menu = true;
+                        }
+
+                        if is_photo || is_file || is_video {
+                            ui.separator();
+                            let fname = msg.media_filename.clone().unwrap_or_else(|| {
+                                if is_photo {
+                                    "image.jpg".into()
+                                } else if is_video {
+                                    "video.mp4".into()
+                                } else {
+                                    "attachment.bin".into()
+                                }
+                            });
+                            let best_url = msg
+                                .media_url
+                                .clone()
+                                .or_else(|| msg.media_thumb_url.clone());
+                            if is_photo
+                                && menu_item(ui, "🔍  Xem ảnh gốc (Lightbox)", p.text_primary)
+                            {
+                                self.open_lightbox_for(
+                                    msg.media_hash.clone(),
+                                    best_url.clone(),
+                                    fname.clone(),
+                                );
+                                close_menu = true;
+                            }
+                            if (is_file || is_video)
+                                && menu_item(ui, "▶  Mở / Phát tệp ngay", p.text_primary)
+                            {
+                                let _ = self.worker.cmd_tx.send(UiCommand::OpenAttachment {
+                                    media_hash: msg.media_hash.clone(),
+                                    fallback_url: best_url.clone(),
+                                    filename: fname.clone(),
+                                });
+                                close_menu = true;
+                            }
+                            if menu_item(ui, "💾  Lưu ra máy...", p.text_primary) {
+                                if let Some(dest) = rfd::FileDialog::new()
+                                    .set_file_name(&fname)
+                                    .save_file()
+                                {
+                                    let _ = self.worker.cmd_tx.send(
+                                        UiCommand::SaveAttachmentToPath {
+                                            media_hash: msg.media_hash.clone(),
+                                            fallback_url: best_url,
+                                            dest_path: dest,
+                                        },
+                                    );
+                                }
+                                close_menu = true;
+                            }
+                        }
+
+                        ui.separator();
+                        if can_edit && menu_item(ui, "✏  Sửa tin nhắn", p.text_primary) {
+                            self.pending_reply = None;
+                            self.composer = msg.content.clone();
+                            self.pending_edit = Some(msg.clone());
+                            ctx.memory_mut(|m| m.request_focus(Id::new("chat_composer_input")));
+                            close_menu = true;
+                        }
+                        if msg.is_self
+                            && !msg.is_recalled
+                            && menu_item(
+                                ui,
+                                "↩  Thu hồi với mọi người",
+                                Color32::from_rgb(234, 88, 12),
+                            )
+                        {
+                            let _ = self.worker.cmd_tx.send(UiCommand::UndoMessage {
+                                thread_id: tid.clone(),
+                                is_group,
+                                msg_id: msg.msg_id.clone(),
+                                cli_msg_id: msg.cli_msg_id.clone(),
+                            });
+                            close_menu = true;
+                        }
+                        if menu_item(ui, "🗑  Xóa chỉ ở phía tôi", p.badge_red) {
+                            let _ = self.worker.cmd_tx.send(UiCommand::DeleteMessageForMe {
+                                thread_id: tid.clone(),
+                                is_group,
+                                msg: Box::new(msg.clone()),
+                            });
+                            close_menu = true;
+                        }
+                    });
+            });
+
+        // Clicking outside menu closes it immediately (skip the frame it just opened)
+        if self.msg_menu_just_opened {
+            self.msg_menu_just_opened = false;
+        } else if let Some(ptr) = ctx.input(|i| {
+            if i.pointer.primary_clicked() {
+                i.pointer.interact_pos()
+            } else {
+                None
+            }
+        }) {
+            if !area_resp.response.rect.contains(ptr) {
+                close_menu = true;
+            }
+        }
+        if close_menu {
+            self.msg_menu = None;
+        }
+    }
+
+    fn render_poll_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        msg: &MessageRecord,
+        text_color: Color32,
+        actions: &mut BubbleActions,
+    ) {
+        let p = self.palette;
+        let poll_id = msg
+            .media_url
+            .as_deref()
+            .and_then(|u| u.strip_prefix("poll://"))
+            .and_then(|s| s.parse::<i64>().ok());
+
+        if let Some(pid) = poll_id {
+            if !self.polls.contains_key(&pid) && self.poll_requested.insert(pid) {
+                let _ = self.worker.cmd_tx.send(UiCommand::LoadPollDetail(pid));
+            }
+        }
+
+        let poll_info = poll_id.and_then(|pid| self.polls.get(&pid).cloned());
+        Frame::new()
+            .fill(if p.dark {
+                Color32::from_rgb(24, 34, 48)
+            } else {
+                Color32::from_rgb(248, 250, 252)
+            })
+            .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.45)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_min_width(240.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("📊 Bình chọn nhóm")
+                            .small()
+                            .strong()
+                            .color(p.accent),
+                    );
+                    if let Some(ref info) = poll_info {
+                        let status_lbl = if info.is_closed {
+                            "Đã đóng"
+                        } else {
+                            "Đang mở"
+                        };
+                        let status_col = if info.is_closed {
+                            p.text_muted
+                        } else {
+                            p.online_green
+                        };
+                        ui.label(RichText::new(format!("• {status_lbl}")).small().color(status_col));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(pid) = poll_id {
+                            if ui
+                                .small_button("↻")
+                                .on_hover_text("Tải lại kết quả bình chọn")
+                                .clicked()
+                            {
+                                actions.refresh_poll_id = Some(pid);
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
+                if let Some(info) = poll_info {
+                    ui.label(
+                        RichText::new(&info.question)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(6.0);
+
+                    let total = info.total_votes.max(1) as f32;
+                    for opt in &info.options {
+                        let frac = (opt.votes.max(0) as f32 / total).clamp(0.0, 1.0);
+                        Frame::new()
+                            .fill(if opt.voted {
+                                p.accent.gamma_multiply(0.16)
+                            } else {
+                                p.surface_bg
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if opt.voted { p.accent } else { p.border },
+                            ))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(&opt.content)
+                                                .size(13.0)
+                                                .color(p.text_primary),
+                                        );
+                                        let bar_w = 160.0_f32;
+                                        let (bar_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(bar_w, 6.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            bar_rect,
+                                            CornerRadius::same(3),
+                                            p.border,
+                                        );
+                                        if frac > 0.0 {
+                                            let fill_rect = Rect::from_min_size(
+                                                bar_rect.min,
+                                                Vec2::new((bar_w * frac).max(6.0), 6.0),
+                                            );
+                                            ui.painter().rect_filled(
+                                                fill_rect,
+                                                CornerRadius::same(3),
+                                                p.accent,
+                                            );
+                                        }
+                                    });
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if !info.is_closed {
+                                                let btn_lbl = if opt.voted {
+                                                    "✓ Đã chọn"
+                                                } else {
+                                                    "Chọn"
+                                                };
+                                                let btn = Button::new(
+                                                    RichText::new(btn_lbl).small().color(
+                                                        if opt.voted {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            p.text_primary
+                                                        },
+                                                    ),
+                                                )
+                                                .fill(if opt.voted {
+                                                    p.accent
+                                                } else {
+                                                    p.input_bg
+                                                })
+                                                .corner_radius(CornerRadius::same(6));
+                                                if ui.add(btn).clicked() {
+                                                    let mut next_ids: Vec<i64> = if info.allow_multi_choices {
+                                                        info.options
+                                                            .iter()
+                                                            .filter(|o| o.voted)
+                                                            .map(|o| o.option_id)
+                                                            .collect()
+                                                    } else {
+                                                        Vec::new()
+                                                    };
+                                                    if opt.voted {
+                                                        next_ids.retain(|id| *id != opt.option_id);
+                                                    } else if !next_ids.contains(&opt.option_id) {
+                                                        next_ids.push(opt.option_id);
+                                                    }
+                                                    actions.vote_poll_req =
+                                                        Some((info.poll_id, next_ids));
+                                                }
+                                            }
+                                            ui.label(
+                                                RichText::new(format!("{} phiếu", opt.votes))
+                                                    .small()
+                                                    .color(p.text_muted),
+                                            );
+                                        },
+                                    );
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                    ui.label(
+                        RichText::new(format!("Tổng cộng: {} lượt bình chọn", info.total_votes))
+                            .small()
+                            .color(p.text_muted),
+                    );
+                } else {
+                    ui.label(RichText::new(&msg.content).color(text_color));
+                    if poll_id.is_some() {
+                        ui.label(
+                            RichText::new("Đang tải chi tiết bình chọn...")
+                                .small()
+                                .color(p.text_muted),
+                        );
+                    }
+                }
+            });
+    }
+
+    fn render_bubble_text_with_quote(
+        &mut self,
+        ui: &mut egui::Ui,
+        raw_content: &str,
+        is_self: bool,
+        text_color: Color32,
+    ) {
+        let p = self.palette;
+        let formatted = theme::format_zalo_emoticons(raw_content);
+        if let Some((q_sender, q_text, body)) = split_quote_header(&formatted) {
+            let quote_bg = if p.dark {
+                if is_self {
+                    Color32::from_rgb(0, 82, 204)
+                } else {
+                    Color32::from_rgb(40, 50, 66)
+                }
+            } else if is_self {
+                Color32::from_rgb(198, 223, 255)
+            } else {
+                Color32::from_rgb(241, 245, 249)
+            };
+            let bar_color = if is_self && p.dark {
+                Color32::from_rgb(147, 197, 253)
+            } else {
+                p.accent
+            };
+
+            let q_resp = Frame::new()
+                .fill(quote_bg)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin {
+                    left: 11,
+                    right: 10,
+                    top: 6,
+                    bottom: 6,
+                })
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(q_sender)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(if is_self && p.dark {
+                                        Color32::WHITE
+                                    } else {
+                                        p.text_primary
+                                    }),
+                            )
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(truncate_chars(q_text, 120))
+                                    .size(12.0)
+                                    .color(if is_self && p.dark {
+                                        Color32::from_white_alpha(200)
+                                    } else {
+                                        p.text_secondary
+                                    }),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+
+            let qrect = q_resp.response.rect;
+            let bar_rect = Rect::from_min_max(
+                Pos2::new(qrect.min.x + 2.0, qrect.min.y + 4.0),
+                Pos2::new(qrect.min.x + 5.0, qrect.max.y - 4.0),
+            );
+            ui.painter()
+                .rect_filled(bar_rect, CornerRadius::same(2), bar_color);
+
+            ui.add_space(6.0);
+            self.render_text_with_links_and_emojis(ui, body, text_color, bar_color);
+        } else {
+            let link_col = if is_self && p.dark {
+                Color32::from_rgb(191, 219, 254)
+            } else {
+                p.accent
+            };
+            self.render_text_with_links_and_emojis(ui, &formatted, text_color, link_col);
+        }
+    }
+
+    fn render_text_with_links_and_emojis(
+        &mut self,
+        ui: &mut egui::Ui,
+        text: &str,
+        text_color: Color32,
+        link_color: Color32,
+    ) {
+        let has_urls = !extract_urls(text).is_empty();
+        let has_emojis = emoji::split_text_and_emojis(text)
+            .iter()
+            .any(|s| matches!(s, TextSegment::Emoji { .. }));
+
+        if !has_urls && !has_emojis {
+            ui.add(
+                egui::Label::new(RichText::new(text).color(text_color))
+                    .wrap()
+                    .selectable(true),
+            );
+            return;
+        }
+
+        for line in text.lines() {
+            let segs = emoji::split_text_and_emojis(line);
+            let line_has_urls = !extract_urls(line).is_empty();
+            let line_has_emojis = segs
+                .iter()
+                .any(|s| matches!(s, TextSegment::Emoji { .. }));
+            if !line_has_urls && !line_has_emojis {
+                ui.add(
+                    egui::Label::new(RichText::new(line).color(text_color))
+                        .wrap()
+                        .selectable(true),
+                );
+                continue;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for seg in segs {
+                    match seg {
+                        TextSegment::Emoji { raw, codepoint } => {
+                            self.ensure_emoji_requested(&codepoint);
+                            if let Some(tex) = self.emoji_textures.get(&codepoint) {
+                                ui.image((tex.id(), Vec2::splat(18.0)));
+                            } else {
+                                ui.label(RichText::new(raw).color(text_color));
+                            }
+                        }
+                        TextSegment::Text(chunk) => {
+                            if extract_urls(chunk).is_empty() {
+                                let t = chunk.trim();
+                                if !t.is_empty() {
+                                    ui.label(RichText::new(t).color(text_color));
+                                }
+                            } else {
+                                for token in chunk.split_whitespace() {
+                                    if let Some(clean) = clean_http_url(token) {
+                                        if ui
+                                            .link(RichText::new(token).color(link_color).underline())
+                                            .on_hover_text(&clean)
+                                            .clicked()
+                                        {
+                                            ui.ctx().open_url(OpenUrl::new_tab(clean));
+                                        }
+                                    } else {
+                                        ui.label(RichText::new(token).color(text_color));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    fn render_create_poll_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_create_poll {
+            return;
+        }
+        let Some(group_id) = self.selected_thread.clone() else {
+            self.show_create_poll = false;
+            return;
+        };
+        let p = self.palette;
+        let mut close_it = false;
+        let mut submit = false;
+
+        egui::Window::new("Tạo bình chọn nhóm")
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(Vec2::new(400.0, 380.0))
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Câu hỏi bình chọn:").strong());
+                ui.add(
+                    TextEdit::singleline(&mut self.poll_question)
+                        .desired_width(ui.available_width())
+                        .hint_text("Ví dụ: Trưa nay nhóm mình ăn gì?"),
+                );
+                ui.add_space(8.0);
+                ui.label(RichText::new("Các phương án lựa chọn:").strong());
+
+                let mut remove_idx: Option<usize> = None;
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        let len = self.poll_options.len();
+                        for (idx, opt) in self.poll_options.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    TextEdit::singleline(opt)
+                                        .desired_width((ui.available_width() - 34.0).max(160.0))
+                                        .hint_text(format!("Phương án {}", idx + 1)),
+                                );
+                                if len > 2 && ui.small_button("✕").clicked() {
+                                    remove_idx = Some(idx);
+                                }
+                            });
+                        }
+                    });
+                if let Some(i) = remove_idx {
+                    self.poll_options.remove(i);
+                }
+
+                if self.poll_options.len() < 10 && ui.button("+ Thêm phương án").clicked() {
+                    self.poll_options.push(String::new());
+                }
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut self.poll_allow_multi,
+                    "Cho phép chọn nhiều phương án cùng lúc",
+                );
+                ui.separator();
+
+                let valid_options: Vec<String> = self
+                    .poll_options
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let can_create = !self.poll_question.trim().is_empty() && valid_options.len() >= 2;
+
+                ui.horizontal(|ui| {
+                    let create_btn = Button::new(
+                        RichText::new("Tạo bình chọn")
+                            .color(Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(if can_create { p.accent } else { p.text_muted });
+                    if ui.add_enabled(can_create, create_btn).clicked() {
+                        submit = true;
+                    }
+                    if ui.button("Hủy").clicked() {
+                        close_it = true;
+                    }
+                });
+            });
+
+        if submit {
+            let options: Vec<String> = self
+                .poll_options
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let _ = self.worker.cmd_tx.send(UiCommand::CreatePoll {
+                group_id,
+                question: self.poll_question.trim().to_string(),
+                options,
+                allow_multi: self.poll_allow_multi,
+            });
+            close_it = true;
+        }
+        if close_it {
+            self.show_create_poll = false;
+        }
+    }
+
+    fn filter_pill(&mut self, ui: &mut egui::Ui, target: ThreadFilter, label: &str, p: &Palette) {
+        let active = self.filter == target;
+        let fill = if active { p.accent } else { p.input_bg };
+        let fg = if active {
+            Color32::WHITE
+        } else {
+            p.text_secondary
+        };
+        let btn = Button::new(RichText::new(label).size(12.5).color(fg))
+            .fill(fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(14));
+        if ui.add(btn).clicked() {
+            self.filter = target;
+        }
+    }
+
+    fn render_lightbox(&mut self, ctx: &egui::Context) {
+        if self.lightbox.is_none() {
+            return;
+        }
+
+        // Keyboard left/right navigation inside Lightbox
+        if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
+            self.navigate_lightbox(-1);
+        } else if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
+            self.navigate_lightbox(1);
+        }
+
+        let p = self.palette;
+        let mut close_it = false;
+        let mut nav_delta: isize = 0;
+        let mut save_req: Option<(Option<String>, Option<String>, String)> = None;
+        let mut open_os_req: Option<(Option<String>, Option<String>, String)> = None;
+        let mut copy_status: Option<String> = None;
+        let screen = ctx.screen_rect().size();
+        let win_w = (screen.x * 0.78).clamp(520.0, 960.0);
+        let win_h = (screen.y * 0.80).clamp(420.0, 720.0);
+
+        if let Some(ref mut lb) = self.lightbox {
+            let wheel_y = ctx.input(|i| {
+                if i.modifiers.command {
+                    i.smooth_scroll_delta.y
+                } else {
+                    0.0
+                }
+            });
+            if wheel_y.abs() > 1.0 {
+                lb.zoom = (lb.zoom + wheel_y * 0.0025).clamp(0.5, 3.0);
+            }
+
+            let cur_title = lb
+                .current()
+                .map(|c| c.title.clone())
+                .unwrap_or_else(|| "image.jpg".into());
+            let total = lb.gallery.len();
+            let pos = lb.index + 1;
+
+            egui::Window::new(format!("Xem ảnh ({pos}/{total}) — {cur_title}"))
+                .collapsible(false)
+                .resizable(true)
+                .fixed_size(Vec2::new(win_w, win_h))
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if total > 1 {
+                            if ui.button("◀ Trước").clicked() {
+                                nav_delta = -1;
+                            }
+                            if ui.button("Sau ▶").clicked() {
+                                nav_delta = 1;
+                            }
+                            ui.separator();
+                        }
+                        if ui.button("-").clicked() {
+                            lb.zoom = (lb.zoom - 0.25).max(0.5);
+                        }
+                        if ui.button(format!("{:.0}%", lb.zoom * 100.0)).clicked() {
+                            lb.zoom = 1.0;
+                        }
+                        if ui.button("+").clicked() {
+                            lb.zoom = (lb.zoom + 0.25).min(3.0);
+                        }
+                        ui.separator();
+
+                        if let Some((w, h, ref rgba)) = lb.raw_rgba {
+                            if ui.button("Sao chép ảnh").clicked() {
+                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    let data = arboard::ImageData {
+                                        width: w as usize,
+                                        height: h as usize,
+                                        bytes: std::borrow::Cow::Borrowed(rgba),
+                                    };
+                                    if cb.set_image(data).is_ok() {
+                                        copy_status = Some("Đã sao chép ảnh vào Clipboard!".into());
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(cur) = lb.current() {
+                            if ui.button("Mở bằng ứng dụng ảnh").clicked() {
+                                open_os_req = Some((
+                                    cur.media_hash.clone(),
+                                    cur.fallback_url.clone(),
+                                    cur.title.clone(),
+                                ));
+                            }
+                            let save_btn = Button::new(
+                                RichText::new("Lưu ảnh...")
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(p.accent);
+                            if ui.add(save_btn).clicked() {
+                                save_req = Some((
+                                    cur.media_hash.clone(),
+                                    cur.fallback_url.clone(),
+                                    cur.title.clone(),
+                                ));
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Đóng (Esc)").clicked() {
+                                close_it = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    let view_w = (win_w - 36.0).max(260.0);
+                    let view_h = (win_h - 86.0).max(240.0);
+                    if let Some(ref tex) = lb.texture {
+                        let base = fit_size(tex.size_vec2(), Vec2::new(view_w, view_h));
+                        let disp = base * lb.zoom;
+                        egui::ScrollArea::both()
+                            .max_width(view_w)
+                            .max_height(view_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.image((tex.id(), disp));
+                                });
+                            });
+                    } else {
+                        ui.allocate_ui(Vec2::new(view_w, view_h), |ui| {
+                            ui.centered_and_justified(|ui| {
+                                ui.label("Đang tải ảnh độ phân giải gốc...");
+                            });
+                        });
+                    }
+                });
+        }
+
+        if let Some(msg) = copy_status {
+            self.status_banner = msg;
+        }
+        if nav_delta != 0 {
+            self.navigate_lightbox(nav_delta);
+        }
+        if close_it {
+            self.lightbox = None;
+        }
+        if let Some((media_hash, fallback_url, filename)) = open_os_req {
+            let _ = self.worker.cmd_tx.send(UiCommand::OpenAttachment {
+                media_hash,
+                fallback_url,
+                filename,
+            });
+        }
+        if let Some((media_hash, fallback_url, suggested)) = save_req {
+            if let Some(dest) = rfd::FileDialog::new()
+                .set_file_name(&suggested)
+                .save_file()
+            {
+                let _ = self.worker.cmd_tx.send(UiCommand::SaveAttachmentToPath {
+                    media_hash,
+                    fallback_url,
+                    dest_path: dest,
+                });
+            }
+        }
+    }
+
+    fn render_forward_modal(&mut self, ctx: &egui::Context) {
+        let Some(msg_to_fwd) = self.forward_modal_msg.clone() else {
+            return;
+        };
+        let p = self.palette;
+        let mut close_it = false;
+        let mut chosen: Option<(String, bool)> = None;
+
+        egui::Window::new("Chuyển tiếp tin nhắn")
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(Vec2::new(380.0, 440.0))
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Nội dung: {}",
+                        truncate_chars(&msg_to_fwd.content, 60)
+                    ))
+                    .small()
+                    .color(p.text_secondary),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    TextEdit::singleline(&mut self.forward_search)
+                        .desired_width(ui.available_width())
+                        .hint_text("Tìm bạn bè hoặc nhóm để chuyển tiếp..."),
+                );
+                ui.add_space(6.0);
+                ui.separator();
+
+                let fq = fold_vietnamese(self.forward_search.trim());
+                egui::ScrollArea::vertical()
+                    .max_height(310.0)
+                    .show(ui, |ui| {
+                        for t in &self.threads {
+                            if !fq.is_empty() && !fold_vietnamese(&t.name).contains(&fq) {
+                                continue;
+                            }
+                            let prefix = if t.is_group { "[Nhóm] " } else { "" };
+                            if ui
+                                .selectable_label(false, format!("{prefix}{}", t.name))
+                                .clicked()
+                            {
+                                chosen = Some((t.id.clone(), t.is_group));
+                            }
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Hủy").clicked() {
+                        close_it = true;
+                    }
+                });
+            });
+
+        if let Some((target_thread_id, target_is_group)) = chosen {
+            let _ = self.worker.cmd_tx.send(UiCommand::ForwardMessage {
+                target_thread_id,
+                target_is_group,
+                msg: Box::new(msg_to_fwd),
+            });
+            close_it = true;
+        }
+        if close_it {
+            self.forward_modal_msg = None;
+            self.forward_search.clear();
+        }
+    }
+
+    fn render_vault_settings_view(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+        let canvas = Frame::new().fill(p.chat_bg);
+        egui::CentralPanel::default().frame(canvas).show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.set_max_width(760.0);
+                        ui.add_space(18.0);
+                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                            ui.label(
+                                RichText::new("Kho lưu trữ E2EE & Cài đặt")
+                                    .size(20.0)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Phiên đăng nhập & khóa S3 luôn được mã hóa bằng Windows DPAPI. Cấu hình lưu tại config.toml.",
+                                )
+                                .small()
+                                .color(p.text_muted),
+                            );
+                            ui.add_space(10.0);
+
+                            // Segmented Settings Category Tabs
+                            Frame::new()
+                                .fill(p.surface_bg)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (tab_id, label) in [
+                                            (SettingsTab::Appearance, "🎨 Giao diện & Ứng dụng"),
+                                            (SettingsTab::CloudVault, "☁ Kho E2EE & Đám mây"),
+                                            (SettingsTab::PhoneSync, "📱 Đồng bộ Điện thoại"),
+                                            (SettingsTab::Updates, "⬆ Cập nhật & Hệ thống"),
+                                        ] {
+                                            let active = self.settings_tab == tab_id;
+                                            let btn = Button::new(
+                                                RichText::new(label).size(13.0).color(if active {
+                                                    Color32::WHITE
+                                                } else {
+                                                    p.text_primary
+                                                }),
+                                            )
+                                            .fill(if active {
+                                                p.accent
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            })
+                                            .corner_radius(CornerRadius::same(8))
+                                            .min_size(Vec2::new(150.0, 32.0));
+                                            if ui.add(btn).clicked() {
+                                                self.settings_tab = tab_id;
+                                            }
+                                        }
+                                    });
+                                });
+                            ui.add_space(12.0);
+
+                            match self.settings_tab {
+                                SettingsTab::Appearance => {
+                                    settings_card(
+                                        ui,
+                                        &p,
+                                        "Bảng màu dịu mắt & Đọc sách (giảm gam sáng chói)",
+                                        |ui| {
+                                            let active_preset = self.current_theme_preset();
+                                            let cell_w = ((ui.available_width() - 20.0) / 3.0)
+                                                .clamp(170.0, 232.0);
+                                            egui::Grid::new("settings_theme_grid")
+                                                .num_columns(3)
+                                                .spacing(Vec2::new(8.0, 8.0))
+                                                .show(ui, |ui| {
+                                                    for (idx, &preset) in
+                                                        ThemePreset::ALL.iter().enumerate()
+                                                    {
+                                                        let selected = active_preset == preset;
+                                                        let (bg_sw, acc_sw) = preset.swatches();
+                                                        let pill_fill = if selected {
+                                                            p.accent
+                                                        } else {
+                                                            p.input_bg
+                                                        };
+                                                        let text_col = if selected {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            p.text_primary
+                                                        };
+                                                        let frame_resp = Frame::new()
+                                                            .fill(pill_fill)
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                if selected {
+                                                                    p.accent
+                                                                } else {
+                                                                    p.border
+                                                                },
+                                                            ))
+                                                            .corner_radius(CornerRadius::same(8))
+                                                            .inner_margin(Margin::symmetric(10, 7))
+                                                            .show(ui, |ui| {
+                                                                ui.set_min_width(cell_w - 22.0);
+                                                                ui.horizontal(|ui| {
+                                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                                    let (sw_rect, _) = ui
+                                                                        .allocate_exact_size(
+                                                                            Vec2::new(18.0, 14.0),
+                                                                            Sense::hover(),
+                                                                        );
+                                                                    let pt = ui.painter();
+                                                                    pt.circle_filled(
+                                                                        Pos2::new(
+                                                                            sw_rect.min.x + 5.5,
+                                                                            sw_rect.center().y,
+                                                                        ),
+                                                                        5.5,
+                                                                        bg_sw,
+                                                                    );
+                                                                    pt.circle_stroke(
+                                                                        Pos2::new(
+                                                                            sw_rect.min.x + 5.5,
+                                                                            sw_rect.center().y,
+                                                                        ),
+                                                                        5.5,
+                                                                        Stroke::new(
+                                                                            1.0_f32,
+                                                                            Color32::from_black_alpha(
+                                                                                65,
+                                                                            ),
+                                                                        ),
+                                                                    );
+                                                                    pt.circle_filled(
+                                                                        Pos2::new(
+                                                                            sw_rect.min.x + 12.5,
+                                                                            sw_rect.center().y,
+                                                                        ),
+                                                                        5.0,
+                                                                        acc_sw,
+                                                                    );
+                                                                    ui.label(
+                                                                        RichText::new(preset.label())
+                                                                            .size(12.5)
+                                                                            .color(text_col),
+                                                                    );
+                                                                });
+                                                            });
+                                                        let pill_resp = ui
+                                                            .interact(
+                                                                frame_resp.response.rect,
+                                                                Id::new(("theme_pill", preset.id())),
+                                                                Sense::click(),
+                                                            )
+                                                            .on_hover_cursor(
+                                                                CursorIcon::PointingHand,
+                                                            );
+                                                        if pill_resp.clicked() {
+                                                            self.set_theme_preset(ctx, preset);
+                                                        }
+                                                        if (idx + 1).is_multiple_of(3) {
+                                                            ui.end_row();
+                                                        }
+                                                    }
+                                                });
+
+                                            ui.add_space(10.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label("Cỡ chữ hiển thị:");
+                                                for (label, scale) in [
+                                                    ("Nhỏ (90%)", 0.90_f32),
+                                                    ("Vừa (100%)", 1.00_f32),
+                                                    ("Lớn (115%)", 1.15_f32),
+                                                ] {
+                                                    let active = (self.config.desktop.font_scale
+                                                        - scale)
+                                                        .abs()
+                                                        < 0.03;
+                                                    let btn = Button::new(RichText::new(label).color(
+                                                        if active {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            p.text_primary
+                                                        },
+                                                    ))
+                                                    .fill(if active { p.accent } else { p.input_bg });
+                                                    if ui.add(btn).clicked() {
+                                                        self.config.desktop.font_scale = scale;
+                                                        self.ensure_theme(ctx);
+                                                    }
+                                                }
+                                            });
+                                        },
+                                    );
+
+                                    ui.add_space(10.0);
+
+                                    settings_card(
+                                        ui,
+                                        &p,
+                                        "System Tray, Thông báo & Giới hạn ổ đĩa cục bộ",
+                                        |ui| {
+                                            ui.checkbox(
+                                                &mut self.config.desktop.close_to_tray,
+                                                "Bấm nút X sẽ thu gọn xuống System Tray (chạy nền nhẹ RAM)",
+                                            );
+                                            ui.checkbox(
+                                                &mut self.config.desktop.enable_toast,
+                                                "Bật Windows Toast Notification khi có tin nhắn mới",
+                                            );
+                                            ui.checkbox(
+                                                &mut self.config.desktop.toast_hide_preview,
+                                                "Ẩn nội dung tin nhắn trên thông báo Toast (riêng tư)",
+                                            );
+                                            ui.checkbox(
+                                                &mut self.config.cache.auto_download_images,
+                                                "Tự động tải ảnh/tệp đến về LruMediaCache & tạo thumbnail WebP",
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label("Trần cache cục bộ (MB):");
+                                                ui.add(
+                                                    egui::DragValue::new(
+                                                        &mut self.config.cache.max_disk_mb,
+                                                    )
+                                                    .range(128..=32768)
+                                                    .speed(64),
+                                                );
+                                                ui.label("  •  Giới hạn tự tải mỗi file (MB):");
+                                                ui.add(
+                                                    egui::DragValue::new(
+                                                        &mut self.config.cache.auto_download_max_mb,
+                                                    )
+                                                    .range(1..=100),
+                                                );
+                                            });
+                                        },
+                                    );
+                                }
+
+                                SettingsTab::CloudVault => {
+                                    // Storage & Cache Overview
+                                    settings_card(ui, &p, "Tổng quan lưu trữ & Hàng đợi E2EE", |ui| {
+                                        ui.label(format!(
+                                            "Hội thoại: {}  •  Tin nhắn: {} (chưa sync: {})  •  Chưa đọc: {}",
+                                            self.store_stats.total_threads,
+                                            self.store_stats.total_messages,
+                                            self.store_stats.unsynced_messages,
+                                            self.store_stats.total_unread
+                                        ));
+                                        ui.label(format!(
+                                            "Media lập chỉ mục: {} file ({:.2} MB)  •  Đang chờ đẩy E2EE Vault: {}",
+                                            self.store_stats.total_media_blobs,
+                                            self.store_stats.total_media_bytes as f64 / (1024.0 * 1024.0),
+                                            self.store_stats.pending_vault_media
+                                        ));
+                                        ui.label(format!(
+                                            "Cache gốc cục bộ: {:.2} / {:.0} MB ({} file)  •  Thumbnail WebP: {:.2} MB ({} ảnh)",
+                                            self.cache_stats.total_bytes as f64 / (1024.0 * 1024.0),
+                                            self.cache_stats.max_bytes as f64 / (1024.0 * 1024.0),
+                                            self.cache_stats.file_count,
+                                            self.cache_stats.thumb_bytes as f64 / (1024.0 * 1024.0),
+                                            self.cache_stats.thumb_count,
+                                        ));
+                                    });
+
+                                    ui.add_space(10.0);
+
+                                    // E2EE Vault RAM Unlock
+                                    settings_card(
+                                        ui,
+                                        &p,
+                                        "Mở khóa Kho E2EE (Giữ khóa trong RAM phiên chạy)",
+                                        |ui| {
+                                            let status = if self.vault_unlocked {
+                                                RichText::new("● Đã mở khóa — tự động mã hóa & đồng bộ lên kho đám mây")
+                                                    .color(p.online_green)
+                                                    .strong()
+                                            } else {
+                                                RichText::new(
+                                                    "🔒 Đang khóa — ảnh đến vẫn lưu an toàn trong cache + hàng đợi chờ",
+                                                )
+                                                .color(p.warn_amber)
+                                            };
+                                            ui.label(status);
+                                            ui.add_space(4.0);
+
+                                            if !self.vault_unlocked {
+                                                ui.horizontal(|ui| {
+                                                    ui.label("Mật khẩu E2EE:");
+                                                    ui.add(
+                                                        TextEdit::singleline(
+                                                            &mut self.vault_passphrase_input,
+                                                        )
+                                                        .password(true)
+                                                        .desired_width(260.0),
+                                                    );
+                                                    let btn = Button::new(
+                                                        RichText::new("Mở khóa Vault")
+                                                            .color(Color32::WHITE)
+                                                            .strong(),
+                                                    )
+                                                    .fill(p.accent);
+                                                    if ui.add(btn).clicked()
+                                                        && !self
+                                                            .vault_passphrase_input
+                                                            .trim()
+                                                            .is_empty()
+                                                    {
+                                                        let pass = std::mem::take(
+                                                            &mut self.vault_passphrase_input,
+                                                        );
+                                                        let _ = self
+                                                            .worker
+                                                            .cmd_tx
+                                                            .send(UiCommand::UnlockVault(pass));
+                                                    }
+                                                });
+                                            } else {
+                                                ui.horizontal(|ui| {
+                                                    let btn = Button::new(
+                                                        RichText::new("Đồng bộ E2EE ngay")
+                                                            .color(Color32::WHITE)
+                                                            .strong(),
+                                                    )
+                                                    .fill(p.accent);
+                                                    if ui.add(btn).clicked() {
+                                                        let _ = self
+                                                            .worker
+                                                            .cmd_tx
+                                                            .send(UiCommand::SyncNow);
+                                                    }
+                                                    if ui.button("Khóa Vault").clicked() {
+                                                        let _ = self
+                                                            .worker
+                                                            .cmd_tx
+                                                            .send(UiCommand::LockVault);
+                                                    }
+                                                });
+                                                if let Some(ref summary) = self.last_sync_summary {
+                                                    ui.add_space(4.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(summary)
+                                                                .small()
+                                                                .color(p.text_muted),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            }
+                                        },
+                                    );
+
+                                    ui.add_space(10.0);
+
+                                    // Multi-Backend Cloud Storage Config
+                                    settings_card(
+                                        ui,
+                                        &p,
+                                        "Kho lưu trữ đám mây (Google Drive 5TB / OneDrive 5TB / S3-R2 / Cục bộ)",
+                                        |ui| {
+                                            ui.checkbox(
+                                                &mut self.config.sync.auto_archive_media,
+                                                "Tự động đẩy bản sao E2EE ảnh/tệp lên Vault trước khi link Zalo hết hạn",
+                                            );
+                                            ui.horizontal(|ui| {
+                                                ui.label("Chu kỳ tự đồng bộ E2EE khi mở khóa Vault (giây, 0 = tắt):");
+                                                ui.add(
+                                                    egui::DragValue::new(
+                                                        &mut self.config.sync.auto_sync_interval_secs,
+                                                    )
+                                                    .range(0..=3600)
+                                                    .speed(5),
+                                                );
+                                            });
+                                            ui.add_space(6.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(RichText::new("Nơi lưu kho E2EE:").strong());
+                                                for (backend, label) in [
+                                                    (StorageBackend::Local, "📁 Cục bộ / NAS"),
+                                                    (StorageBackend::OneDrive, "☁ OneDrive (5TB)"),
+                                                    (StorageBackend::GoogleDrive, "▲ Google Drive (5TB)"),
+                                                    (StorageBackend::S3, "🗄 S3 / R2 / MinIO"),
+                                                ] {
+                                                    let active = self.config.sync.backend == backend;
+                                                    let btn = Button::new(RichText::new(label).color(
+                                                        if active {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            p.text_primary
+                                                        },
+                                                    ))
+                                                    .fill(if active { p.accent } else { p.input_bg });
+                                                    if ui.add(btn).clicked() {
+                                                        self.config.sync.backend = backend;
+                                                        self.config.sync.use_s3_sync =
+                                                            backend == StorageBackend::S3;
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(6.0);
+
+                                            match self.config.sync.backend {
+                                                StorageBackend::Local => {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                "Lưu bản sao mã hóa E2EE ngay tại thư mục cục bộ (vault_hot & vault_cold).",
+                                                            )
+                                                            .small()
+                                                            .color(p.text_muted),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                                StorageBackend::OneDrive => {
+                                                    ui.separator();
+                                                    let connected =
+                                                        self.config.sync.onedrive.is_connected();
+                                                    if connected {
+                                                        let acc = if self
+                                                            .config
+                                                            .sync
+                                                            .onedrive
+                                                            .account_label
+                                                            .is_empty()
+                                                        {
+                                                            "Đã kết nối OneDrive".to_string()
+                                                        } else {
+                                                            self.config
+                                                                .sync
+                                                                .onedrive
+                                                                .account_label
+                                                                .clone()
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(format!("● {acc}"))
+                                                                .color(p.online_green)
+                                                                .strong(),
+                                                        );
+                                                    } else {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(
+                                                                    "Chưa đăng nhập OneDrive (hỗ trợ tài khoản cá nhân & Microsoft 365 5TB).",
+                                                                )
+                                                                .color(p.warn_amber),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    }
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Thư mục kho trên OneDrive:");
+                                                        ui.add(
+                                                            TextEdit::singleline(
+                                                                &mut self
+                                                                    .config
+                                                                    .sync
+                                                                    .onedrive
+                                                                    .root_folder,
+                                                            )
+                                                            .desired_width(240.0),
+                                                        );
+                                                    });
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Microsoft App Client ID:");
+                                                        ui.add(
+                                                            TextEdit::singleline(
+                                                                &mut self
+                                                                    .config
+                                                                    .sync
+                                                                    .onedrive
+                                                                    .client_id,
+                                                            )
+                                                            .desired_width(320.0)
+                                                            .hint_text(
+                                                                "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+                                                            ),
+                                                        );
+                                                    });
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                "Hướng dẫn nhanh (1 lần): vào portal.azure.com -> App registrations -> New registration -> Redirect URI (Public client/native): http://localhost -> dán Application (client) ID vào trên.",
+                                                            )
+                                                            .small()
+                                                            .color(p.text_muted),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        let login_btn = Button::new(
+                                                            RichText::new(
+                                                                "🔑 Đăng nhập OneDrive qua trình duyệt",
+                                                            )
+                                                            .color(Color32::WHITE)
+                                                            .strong(),
+                                                        )
+                                                        .fill(p.accent);
+                                                        if ui
+                                                            .add_enabled(
+                                                                !self
+                                                                    .config
+                                                                    .sync
+                                                                    .onedrive
+                                                                    .client_id
+                                                                    .trim()
+                                                                    .is_empty(),
+                                                                login_btn,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            let _ = self.worker.cmd_tx.send(
+                                                                UiCommand::ConnectCloudOAuth {
+                                                                    provider:
+                                                                        OAuthProvider::OneDrive,
+                                                                    client_id: self
+                                                                        .config
+                                                                        .sync
+                                                                        .onedrive
+                                                                        .client_id
+                                                                        .clone(),
+                                                                    client_secret: self
+                                                                        .config
+                                                                        .sync
+                                                                        .onedrive
+                                                                        .client_secret
+                                                                        .clone(),
+                                                                    root_folder: self
+                                                                        .config
+                                                                        .sync
+                                                                        .onedrive
+                                                                        .root_folder
+                                                                        .clone(),
+                                                                },
+                                                            );
+                                                        }
+                                                        if connected {
+                                                            if ui
+                                                                .button("↻ Kiểm tra dung lượng")
+                                                                .clicked()
+                                                            {
+                                                                let _ = self.worker.cmd_tx.send(
+                                                                    UiCommand::TestCloudStorage,
+                                                                );
+                                                            }
+                                                            if ui.button("Ngắt kết nối").clicked() {
+                                                                let _ = self.worker.cmd_tx.send(
+                                                                    UiCommand::DisconnectCloudOAuth(
+                                                                        OAuthProvider::OneDrive,
+                                                                    ),
+                                                                );
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                                StorageBackend::GoogleDrive => {
+                                                    ui.separator();
+                                                    let connected =
+                                                        self.config.sync.gdrive.is_connected();
+                                                    if connected {
+                                                        let acc = if self
+                                                            .config
+                                                            .sync
+                                                            .gdrive
+                                                            .account_label
+                                                            .is_empty()
+                                                        {
+                                                            "Đã kết nối Google Drive".to_string()
+                                                        } else {
+                                                            self.config
+                                                                .sync
+                                                                .gdrive
+                                                                .account_label
+                                                                .clone()
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(format!("● {acc}"))
+                                                                .color(p.online_green)
+                                                                .strong(),
+                                                        );
+                                                    } else {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(
+                                                                    "Chưa đăng nhập Google Drive (dùng quyền tối thiểu drive.file — chỉ truy cập thư mục ZaloRust tạo ra).",
+                                                                )
+                                                                .color(p.warn_amber),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    }
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Thư mục kho trên Drive:");
+                                                        ui.add(
+                                                            TextEdit::singleline(
+                                                                &mut self
+                                                                    .config
+                                                                    .sync
+                                                                    .gdrive
+                                                                    .root_folder,
+                                                            )
+                                                            .desired_width(240.0),
+                                                        );
+                                                    });
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Google OAuth Client ID:");
+                                                        ui.add(
+                                                            TextEdit::singleline(
+                                                                &mut self
+                                                                    .config
+                                                                    .sync
+                                                                    .gdrive
+                                                                    .client_id,
+                                                            )
+                                                            .desired_width(340.0)
+                                                            .hint_text(
+                                                                "xxxx.apps.googleusercontent.com",
+                                                            ),
+                                                        );
+                                                    });
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Google Client Secret (nếu có):");
+                                                        ui.add(
+                                                            TextEdit::singleline(
+                                                                &mut self
+                                                                    .config
+                                                                    .sync
+                                                                    .gdrive
+                                                                    .client_secret,
+                                                            )
+                                                            .password(true)
+                                                            .desired_width(260.0),
+                                                        );
+                                                    });
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                "Hướng dẫn nhanh (1 lần): vào console.cloud.google.com -> bật Google Drive API -> Clients -> Create client (Desktop app) -> dán Client ID & Client Secret vào trên.",
+                                                            )
+                                                            .small()
+                                                            .color(p.text_muted),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        let login_btn = Button::new(
+                                                            RichText::new(
+                                                                "🔑 Đăng nhập Google Drive qua trình duyệt",
+                                                            )
+                                                            .color(Color32::WHITE)
+                                                            .strong(),
+                                                        )
+                                                        .fill(p.accent);
+                                                        if ui
+                                                            .add_enabled(
+                                                                !self
+                                                                    .config
+                                                                    .sync
+                                                                    .gdrive
+                                                                    .client_id
+                                                                    .trim()
+                                                                    .is_empty(),
+                                                                login_btn,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            let _ = self.worker.cmd_tx.send(
+                                                                UiCommand::ConnectCloudOAuth {
+                                                                    provider:
+                                                                        OAuthProvider::GoogleDrive,
+                                                                    client_id: self
+                                                                        .config
+                                                                        .sync
+                                                                        .gdrive
+                                                                        .client_id
+                                                                        .clone(),
+                                                                    client_secret: self
+                                                                        .config
+                                                                        .sync
+                                                                        .gdrive
+                                                                        .client_secret
+                                                                        .clone(),
+                                                                    root_folder: self
+                                                                        .config
+                                                                        .sync
+                                                                        .gdrive
+                                                                        .root_folder
+                                                                        .clone(),
+                                                                },
+                                                            );
+                                                        }
+                                                        if connected {
+                                                            if ui
+                                                                .button("↻ Kiểm tra dung lượng")
+                                                                .clicked()
+                                                            {
+                                                                let _ = self.worker.cmd_tx.send(
+                                                                    UiCommand::TestCloudStorage,
+                                                                );
+                                                            }
+                                                            if ui.button("Ngắt kết nối").clicked() {
+                                                                let _ = self.worker.cmd_tx.send(
+                                                                    UiCommand::DisconnectCloudOAuth(
+                                                                        OAuthProvider::GoogleDrive,
+                                                                    ),
+                                                                );
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                                StorageBackend::S3 => {
+                                                    ui.separator();
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Tầng nóng (Tin nhắn + Thumbnail WebP — R2 Free / MinIO)",
+                                                        )
+                                                        .strong(),
+                                                    );
+                                                    s3_fields(ui, &mut self.config.sync.hot_s3);
+                                                    ui.separator();
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Tầng lạnh (Ảnh/Video/Tệp gốc 50–500GB — B2 / MinIO / R2)",
+                                                        )
+                                                        .strong(),
+                                                    );
+                                                    s3_fields(ui, &mut self.config.sync.cold_s3);
+                                                }
+                                            }
+
+                                            if !self.cloud_status.is_empty() {
+                                                ui.add_space(4.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&self.cloud_status)
+                                                            .small()
+                                                            .color(p.text_secondary),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                        },
+                                    );
+                                }
+
+                                SettingsTab::PhoneSync => {
+                                    settings_card(
+                                        ui,
+                                        &p,
+                                        "Đồng bộ lịch sử tin nhắn từ Điện thoại (iOS / Pure-Rust Sync V2)",
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "Kéo trực tiếp lịch sử hội thoại & tin nhắn từ Zalo trên iPhone sang ZaloRust bằng giao thức mã hóa đầu cuối Curve25519 + XEdDSA + ChaCha20-Poly1305 thuần Rust.",
+                                                    )
+                                                    .color(p.text_secondary),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "Cách dùng: 1) Đảm bảo ZaloRust đang Trực tuyến  •  2) Bấm nút 'Đồng bộ từ điện thoại' bên dưới  •  3) Mở Zalo trên iPhone và bấm 'Đồng bộ ngay' khi thông báo hiện lên.",
+                                                    )
+                                                    .small()
+                                                    .color(p.text_muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add_space(8.0);
+
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label("Phạm vi kéo tin:");
+                                                for (limit, label) in [
+                                                    (50usize, "50 hội thoại mới nhất"),
+                                                    (150usize, "150 hội thoại mới nhất"),
+                                                    (0usize, "Toàn bộ hội thoại"),
+                                                ] {
+                                                    let active = self.phone_sync_limit == limit;
+                                                    let btn = Button::new(RichText::new(label).color(
+                                                        if active {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            p.text_primary
+                                                        },
+                                                    ))
+                                                    .fill(if active { p.accent } else { p.input_bg });
+                                                    if ui
+                                                        .add_enabled(
+                                                            !self.phone_sync_progress.running,
+                                                            btn,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.phone_sync_limit = limit;
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(8.0);
+
+                                            let can_start = self.logged_in
+                                                && matches!(self.ws_status, LinkStatus::Online)
+                                                && !self.phone_sync_progress.running;
+                                            ui.horizontal(|ui| {
+                                                let start_btn = Button::new(
+                                                    RichText::new("📱 Bắt đầu đồng bộ từ điện thoại")
+                                                        .color(Color32::WHITE)
+                                                        .strong(),
+                                                )
+                                                .fill(if can_start { p.accent } else { p.text_muted })
+                                                .min_size(Vec2::new(240.0, 34.0));
+                                                if ui.add_enabled(can_start, start_btn).clicked() {
+                                                    let _ = self.worker.cmd_tx.send(
+                                                        UiCommand::StartPhoneSync {
+                                                            max_conversations: self
+                                                                .phone_sync_limit,
+                                                        },
+                                                    );
+                                                }
+                                                if self.phone_sync_progress.running {
+                                                    let stop_btn = Button::new(
+                                                        RichText::new("⏹ Dừng đồng bộ")
+                                                            .color(Color32::WHITE)
+                                                            .strong(),
+                                                    )
+                                                    .fill(p.badge_red)
+                                                    .min_size(Vec2::new(130.0, 34.0));
+                                                    if ui.add(stop_btn).clicked() {
+                                                        let _ = self
+                                                            .worker
+                                                            .cmd_tx
+                                                            .send(UiCommand::CancelPhoneSync);
+                                                    }
+                                                }
+                                            });
+
+                                            ui.add_space(10.0);
+                                            if self.phone_sync_progress.running
+                                                || self.phone_sync_progress.progress > 0.0
+                                            {
+                                                ui.add(
+                                                    egui::ProgressBar::new(
+                                                        self.phone_sync_progress.progress,
+                                                    )
+                                                    .show_percentage()
+                                                    .animate(self.phone_sync_progress.running),
+                                                );
+                                                ui.add_space(4.0);
+                                            }
+                                            ui.label(format!(
+                                                "Hội thoại đã phát hiện: {}  •  Tin nhắn mới đã nạp: {}",
+                                                self.phone_sync_progress.discovered_convs,
+                                                self.phone_sync_progress.imported_messages
+                                            ));
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&self.phone_sync_progress.status)
+                                                        .color(if self.phone_sync_progress.status.starts_with('✓') {
+                                                            p.online_green
+                                                        } else if self.phone_sync_progress.status.starts_with('✗') {
+                                                            p.badge_red
+                                                        } else {
+                                                            p.text_primary
+                                                        }),
+                                                )
+                                                .wrap(),
+                                            );
+                                        },
+                                    );
+                                }
+
+                                SettingsTab::Updates => {
+                                    settings_card(
+                                        ui,
+                                        &p,
+                                        "Cập nhật phần mềm tự động (Xác thực SHA-256)",
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&self.update_status).color(
+                                                        if self.available_update.is_some() {
+                                                            p.online_green
+                                                        } else {
+                                                            p.text_secondary
+                                                        },
+                                                    ),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.checkbox(
+                                                &mut self.config.desktop.auto_check_updates,
+                                                "Tự động kiểm tra phiên bản mới khi khởi động & định kỳ mỗi 2 giờ",
+                                            );
+                                            ui.checkbox(
+                                                &mut self.config.desktop.auto_install_updates,
+                                                "Tự động tải, xác thực SHA-256 và cài đặt ngay khi phát hiện bản phát hành mới",
+                                            );
+                                            ui.horizontal(|ui| {
+                                                ui.label("URL cập nhật (GitHub Releases API hoặc JSON):");
+                                                ui.add(
+                                                    TextEdit::singleline(
+                                                        &mut self
+                                                            .config
+                                                            .desktop
+                                                            .update_manifest_url,
+                                                    )
+                                                    .desired_width(340.0)
+                                                    .hint_text(
+                                                        "https://api.github.com/repos/<owner>/zalorust/releases/latest",
+                                                    ),
+                                                );
+                                            });
+                                            ui.add_space(6.0);
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.update_busy,
+                                                        Button::new("Kiểm tra cập nhật ngay"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    let _ = self.worker.cmd_tx.send(
+                                                        UiCommand::SaveConfig(Box::new(
+                                                            self.config.clone(),
+                                                        )),
+                                                    );
+                                                    self.update_busy = true;
+                                                    self.update_status =
+                                                        "Đang kiểm tra phiên bản mới...".into();
+                                                    let _ = self
+                                                        .worker
+                                                        .cmd_tx
+                                                        .send(UiCommand::CheckForUpdates);
+                                                }
+                                                if let Some(info) = self.available_update.clone() {
+                                                    let install_btn = Button::new(
+                                                        RichText::new(format!(
+                                                            "⬇ Tải & Cài đặt v{} (SHA-256)",
+                                                            info.version
+                                                        ))
+                                                        .color(Color32::WHITE)
+                                                        .strong(),
+                                                    )
+                                                    .fill(p.accent);
+                                                    if ui
+                                                        .add_enabled(!self.update_busy, install_btn)
+                                                        .clicked()
+                                                    {
+                                                        self.update_busy = true;
+                                                        self.update_status = format!(
+                                                            "Đang tải v{} và kiểm tra chữ ký SHA-256...",
+                                                            info.version
+                                                        );
+                                                        let _ = self
+                                                            .worker
+                                                            .cmd_tx
+                                                            .send(UiCommand::InstallUpdate(info));
+                                                    }
+                                                }
+                                            });
+                                            if let Some(ref info) = self.available_update {
+                                                if !info.notes.trim().is_empty() {
+                                                    ui.add_space(4.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(truncate_chars(
+                                                                &info.notes,
+                                                                280,
+                                                            ))
+                                                            .small()
+                                                            .color(p.text_muted),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
+                            }
+
+                            ui.add_space(12.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let save_btn = Button::new(
+                                    RichText::new("Lưu cấu hình ra config.toml")
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(p.accent)
+                                .min_size(Vec2::new(210.0, 36.0));
+                                if ui.add(save_btn).clicked() {
+                                    let _ = self
+                                        .worker
+                                        .cmd_tx
+                                        .send(UiCommand::SaveConfig(Box::new(self.config.clone())));
+                                }
+                                ui.add_space(8.0);
+                                if let Some(ref err) = self.error_banner {
+                                    ui.add(
+                                        egui::Label::new(RichText::new(err).color(p.badge_red))
+                                            .wrap(),
+                                    );
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&self.status_banner)
+                                                .color(p.text_secondary),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
+                            ui.add_space(24.0);
+                        });
+                    });
+                });
+        });
+    }
+    fn render_update_banner(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.available_update.clone() else {
+            return;
+        };
+        if self.update_banner_dismissed {
+            return;
+        }
+        let p = self.palette;
+        let banner_frame = Frame::new()
+            .fill(if p.dark {
+                Color32::from_rgb(24, 52, 42)
+            } else {
+                Color32::from_rgb(232, 248, 238)
+            })
+            .stroke(Stroke::new(1.0_f32, p.online_green))
+            .inner_margin(Margin::symmetric(14, 7));
+
+        egui::TopBottomPanel::top("global_update_banner")
+            .frame(banner_frame)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "🎉 Có phiên bản mới ZaloRust v{} (hiện tại v{})!",
+                            info.version,
+                            updater::CURRENT_VERSION
+                        ))
+                        .strong()
+                        .color(p.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Để sau").clicked() {
+                            self.update_banner_dismissed = true;
+                        }
+                        let btn = Button::new(
+                            RichText::new(if self.update_busy {
+                                "⏳ Đang tải & xác thực..."
+                            } else {
+                                "⬇ Cập nhật ngay (SHA-256)"
+                            })
+                            .color(Color32::WHITE)
+                            .strong(),
+                        )
+                        .fill(p.accent);
+                        if ui.add_enabled(!self.update_busy, btn).clicked() {
+                            self.update_busy = true;
+                            self.update_status = format!(
+                                "Đang tải v{} và kiểm tra chữ ký SHA-256...",
+                                info.version
+                            );
+                            let _ = self.worker.cmd_tx.send(UiCommand::InstallUpdate(info));
+                        }
+                    });
+                });
+            });
+    }
+}
+
+impl eframe::App for ZaloApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_events(ctx);
+        let now = Instant::now();
+        self.typing_peers.retain(|_, (_, exp)| *exp > now);
+        if !self.typing_peers.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(450));
+        }
+        self.ensure_theme(ctx);
+        self.handle_global_shortcuts(ctx);
+        self.handle_close_to_tray(ctx);
+        self.render_nav_rail(ctx);
+        self.render_update_banner(ctx);
+
+        match self.tab {
+            ActiveTab::Chat => {
+                if self.logged_in {
+                    self.render_chat_view(ctx);
+                    self.render_emoji_sticker_popover(ctx);
+                    self.render_msg_context_menu(ctx);
+                    self.render_lightbox(ctx);
+                    self.render_forward_modal(ctx);
+                    self.render_create_poll_modal(ctx);
+                } else {
+                    self.render_login_screen(ctx);
+                }
+            }
+            ActiveTab::VaultSettings => self.render_vault_settings_view(ctx),
+        }
+    }
+}
+
+fn session_expired_reason_vi(code: i64) -> String {
+    match code {
+        3000 => "Tài khoản vừa đăng nhập trên trình duyệt Web hoặc thiết bị khác — phiên ZaloRust đã bị ngắt. Lịch sử tin nhắn vẫn được giữ nguyên.".into(),
+        3003 => "Phiên đăng nhập Zalo đã bị thu hồi từ thiết bị khác. Hãy quét lại mã QR để kết nối tiếp.".into(),
+        _ => format!(
+            "Phiên Zalo đã hết hạn hoặc bị đăng xuất (mã {code}). Hãy bấm 'Đăng nhập lại bằng QR' để kết nối lại (lịch sử tin nhắn vẫn giữ nguyên)."
+        ),
+    }
+}
+
+fn attach_thread_context_menu(
+    resp: &egui::Response,
+    thread: &ThreadRecord,
+    cmds: &mut Vec<UiCommand>,
+) {
+    resp.context_menu(|ui| {
+        let pin_label = if thread.is_pinned {
+            "📌 Bỏ ghim hội thoại"
+        } else {
+            "📌 Ghim lên đầu"
+        };
+        if ui.button(pin_label).clicked() {
+            cmds.push(UiCommand::SetThreadPinned {
+                thread_id: thread.id.clone(),
+                pinned: !thread.is_pinned,
+            });
+            ui.close_menu();
+        }
+        let mute_label = if thread.is_muted {
+            "🔔 Bật lại thông báo"
+        } else {
+            "🔕 Tắt thông báo hội thoại này"
+        };
+        if ui.button(mute_label).clicked() {
+            cmds.push(UiCommand::SetThreadMuted {
+                thread_id: thread.id.clone(),
+                muted: !thread.is_muted,
+            });
+            ui.close_menu();
+        }
+        if thread.unread_count > 0 && ui.button("✓ Đánh dấu đã đọc").clicked() {
+            cmds.push(UiCommand::MarkThreadRead(thread.id.clone()));
+            ui.close_menu();
+        }
+    });
+}
+
+fn split_quote_header(text: &str) -> Option<(&str, &str, &str)> {
+    let rest = text.strip_prefix("↪ ")?;
+    let (first_line, body) = rest.split_once('\n')?;
+    let (sender, quoted_raw) = first_line.split_once(": ")?;
+    let quoted = quoted_raw.trim_matches('"');
+    Some((sender.trim(), quoted, body))
+}
+
+fn clean_http_url(token: &str) -> Option<String> {
+    let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '"' | '\'' | ',' | ';'));
+    if (trimmed.starts_with("https://") || trimmed.starts_with("http://")) && trimmed.len() > 10 {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_urls(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in text.split_whitespace() {
+        if let Some(url) = clean_http_url(token) {
+            if !out.contains(&url) {
+                out.push(url);
+            }
+        }
+    }
+    out
+}
+
+fn is_photo_msg(msg: &MessageRecord) -> bool {
+    matches!(msg.msg_type.as_str(), "chat.photo" | "chat.gif" | "chat.doodle")
+        || msg.msg_type.contains("photo")
+}
+
+fn is_file_msg(msg: &MessageRecord) -> bool {
+    msg.msg_type == "share.file"
+        || msg.msg_type.contains("file")
+        || msg.msg_type == "chat.video.msg"
+        || msg.msg_type == "chat.voice"
+}
+
+fn draw_thread_card(
+    ui: &mut egui::Ui,
+    thread: &ThreadRecord,
+    selected: bool,
+    avatar_tex: Option<&TextureHandle>,
+    typing_preview: Option<&str>,
+    p: &Palette,
+) -> egui::Response {
+    let desired = Vec2::new(ui.available_width(), 66.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+
+    let bg = if selected {
+        p.sidebar_selected
+    } else if resp.hovered() {
+        p.sidebar_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+
+    let card_rect = rect.shrink2(Vec2::new(6.0, 2.0));
+    ui.painter()
+        .rect_filled(card_rect, CornerRadius::same(10), bg);
+
+    let ava_center = Pos2::new(card_rect.min.x + 28.0, card_rect.center().y);
+    theme::draw_avatar(
+        ui,
+        ava_center,
+        20.0,
+        &thread.id,
+        &thread.name,
+        thread.is_group,
+        avatar_tex,
+        if selected {
+            p.sidebar_selected
+        } else {
+            p.sidebar_bg
+        },
+    );
+
+    let painter = ui.painter();
+    let text_left = card_rect.min.x + 58.0;
+    let text_right = card_rect.max.x - 10.0;
+
+    let ts_str = format_thread_time(thread.last_ts_ms);
+    let ts_width = if ts_str.is_empty() { 0.0 } else { 52.0 };
+    let flags_prefix = match (thread.is_pinned, thread.is_muted) {
+        (true, true) => "📌🔕 ",
+        (true, false) => "📌 ",
+        (false, true) => "🔕 ",
+        (false, false) => "",
+    };
+    let max_name_chars =
+        (((text_right - text_left - ts_width) / 7.4).max(10.0)) as usize;
+    let display_name = truncate_chars(&format!("{flags_prefix}{}", thread.name), max_name_chars);
+
+    let name_pos = Pos2::new(text_left, card_rect.min.y + 13.0);
+    painter.text(
+        name_pos,
+        Align2::LEFT_TOP,
+        display_name,
+        egui::FontId::proportional(14.0),
+        p.text_primary,
+    );
+
+    if !ts_str.is_empty() {
+        painter.text(
+            Pos2::new(text_right, card_rect.min.y + 14.0),
+            Align2::RIGHT_TOP,
+            ts_str,
+            egui::FontId::proportional(11.5),
+            p.text_muted,
+        );
+    }
+
+    let unread_reserve = if thread.unread_count > 0 { 32.0 } else { 0.0 };
+    let max_prev_chars = (((text_right - text_left - unread_reserve) / 6.6).max(12.0)) as usize;
+    let (preview_shown, preview_color) = if let Some(tp) = typing_preview {
+        (truncate_chars(tp, max_prev_chars), p.accent)
+    } else {
+        let preview_clean = clean_preview_text(&thread.last_preview, thread.is_group);
+        let col = if thread.unread_count > 0 {
+            p.text_primary
+        } else {
+            p.text_muted
+        };
+        (truncate_chars(&preview_clean, max_prev_chars), col)
+    };
+
+    painter.text(
+        Pos2::new(text_left, card_rect.min.y + 35.0),
+        Align2::LEFT_TOP,
+        preview_shown,
+        egui::FontId::proportional(12.5),
+        preview_color,
+    );
+
+    if thread.unread_count > 0 {
+        let badge_txt = if thread.unread_count > 99 {
+            "99+".into()
+        } else {
+            thread.unread_count.to_string()
+        };
+        let bw = (badge_txt.len() as f32 * 6.5 + 10.0).max(18.0);
+        let b_rect = Rect::from_center_size(
+            Pos2::new(text_right - bw * 0.5, card_rect.min.y + 42.0),
+            Vec2::new(bw, 18.0),
+        );
+        let badge_col = if thread.is_muted {
+            p.text_muted
+        } else {
+            p.badge_red
+        };
+        painter.rect_filled(b_rect, CornerRadius::same(9), badge_col);
+        painter.text(
+            b_rect.center(),
+            Align2::CENTER_CENTER,
+            badge_txt,
+            egui::FontId::proportional(10.5),
+            Color32::WHITE,
+        );
+    }
+
+    resp
+}
+
+fn draw_date_divider(ui: &mut egui::Ui, label: &str, p: &Palette) {
+    ui.add_space(10.0);
+    ui.vertical_centered(|ui| {
+        Frame::new()
+            .fill(p.date_pill_bg)
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(12, 3))
+            .show(ui, |ui| {
+                ui.label(RichText::new(label).size(11.5).color(p.date_pill_text));
+            });
+    });
+    ui.add_space(6.0);
+}
+
+fn settings_card(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    title: &str,
+    add_body: impl FnOnce(&mut egui::Ui),
+) {
+    Frame::new()
+        .fill(p.surface_bg)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(title)
+                    .size(15.0)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            ui.add_space(6.0);
+            add_body(ui);
+        });
+}
+
+fn s3_fields(ui: &mut egui::Ui, cfg: &mut crate::config::S3EndpointConfig) {
+    ui.horizontal(|ui| {
+        ui.label("Endpoint:");
+        ui.add(TextEdit::singleline(&mut cfg.endpoint).desired_width(380.0));
+    });
+    ui.horizontal(|ui| {
+        ui.label("Bucket:");
+        ui.add(TextEdit::singleline(&mut cfg.bucket).desired_width(180.0));
+        ui.label("Region:");
+        ui.add(TextEdit::singleline(&mut cfg.region).desired_width(120.0));
+    });
+    ui.horizontal(|ui| {
+        ui.label("Access Key:");
+        ui.add(TextEdit::singleline(&mut cfg.access_key_id).desired_width(240.0));
+    });
+    ui.horizontal(|ui| {
+        ui.label("Secret Key:");
+        ui.add(
+            TextEdit::singleline(&mut cfg.secret_access_key)
+                .password(true)
+                .desired_width(240.0),
+        );
+    });
+}
+
+fn clean_preview_text(raw: &str, is_group: bool) -> String {
+    let one_line: String = raw
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let trimmed = one_line.trim();
+    if trimmed.is_empty() {
+        return if is_group {
+            "Nhóm trò chuyện".into()
+        } else {
+            "Chưa có tin nhắn".into()
+        };
+    }
+    match trimmed {
+        "[Hình ảnh]" => "📷 Hình ảnh".into(),
+        "[Tệp đính kèm]" => "📎 Tệp đính kèm".into(),
+        "[Sticker]" => "Sticker".into(),
+        "[Tin nhắn thoại]" => "🎤 Tin nhắn thoại".into(),
+        "[Video]" => "🎬 Video".into(),
+        other => other.to_string(),
+    }
+}
+
+fn format_thread_time(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return String::new();
+    }
+    let Some(dt) = Local.timestamp_millis_opt(ts_ms).single() else {
+        return String::new();
+    };
+    let now = Local::now();
+    if dt.date_naive() == now.date_naive() {
+        dt.format("%H:%M").to_string()
+    } else if (now.date_naive() - dt.date_naive()).num_days() == 1 {
+        "Hôm qua".into()
+    } else if dt.year() == now.year() {
+        dt.format("%d/%m").to_string()
+    } else {
+        dt.format("%d/%m/%y").to_string()
+    }
+}
+
+fn format_date_divider(ts_ms: i64) -> String {
+    let Some(dt) = Local.timestamp_millis_opt(ts_ms).single() else {
+        return String::new();
+    };
+    let now = Local::now();
+    let diff = (now.date_naive() - dt.date_naive()).num_days();
+    if diff == 0 {
+        "Hôm nay".into()
+    } else if diff == 1 {
+        "Hôm qua".into()
+    } else {
+        dt.format("%d/%m/%Y").to_string()
+    }
+}
+
+fn mask_circle_rgba(width: u32, height: u32, rgba: &mut [u8]) {
+    let cx = width as f32 * 0.5;
+    let cy = height as f32 * 0.5;
+    let radius = cx.min(cy);
+    for y in 0..height {
+        for x in 0..width {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let alpha_idx = ((y * width + x) * 4 + 3) as usize;
+            if alpha_idx < rgba.len() {
+                if dist >= radius {
+                    rgba[alpha_idx] = 0;
+                } else if dist > radius - 1.2 {
+                    let frac = (radius - dist) / 1.2;
+                    rgba[alpha_idx] = ((rgba[alpha_idx] as f32) * frac).round() as u8;
+                }
+            }
+        }
+    }
+}
+
+fn fit_size(orig: Vec2, max_box: Vec2) -> Vec2 {
+    if orig.x <= 0.0 || orig.y <= 0.0 {
+        return Vec2::new(64.0, 64.0);
+    }
+    let scale = (max_box.x / orig.x).min(max_box.y / orig.y).min(1.0);
+    Vec2::new((orig.x * scale).max(24.0), (orig.y * scale).max(24.0))
+}
+
+fn format_bytes(bytes: i64) -> String {
+    let b = bytes.max(0) as f64;
+    if b >= 1024.0 * 1024.0 {
+        format!("{:.2} MB", b / (1024.0 * 1024.0))
+    } else if b >= 1024.0 {
+        format!("{:.1} KB", b / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in s.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn draw_qr_matrix(ui: &mut egui::Ui, width: usize, modules: &[bool], size_px: f32) {
+    let quiet = 2usize;
+    let total = width + quiet * 2;
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size_px), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), Color32::WHITE);
+    let cell = size_px / total as f32;
+    for y in 0..width {
+        for x in 0..width {
+            if modules[y * width + x] {
+                let min = Pos2::new(
+                    rect.min.x + (x + quiet) as f32 * cell,
+                    rect.min.y + (y + quiet) as f32 * cell,
+                );
+                let max = Pos2::new(min.x + cell + 0.5, min.y + cell + 0.5);
+                painter.rect_filled(
+                    Rect::from_min_max(min, max),
+                    CornerRadius::ZERO,
+                    Color32::BLACK,
+                );
+            }
+        }
+    }
+}
+
+/// Detect Ctrl+V rising edge on Windows so clipboard images work even when egui-winit
+/// intercepts the key event for text-only paste handling.
+#[cfg(windows)]
+fn poll_win32_ctrl_v_edge(window_focused: bool, prev_down: &mut bool) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
+
+    // SAFETY: GetAsyncKeyState is a pure Win32 keyboard query taking virtual-key constants.
+    let v_state = unsafe { GetAsyncKeyState(0x56 /* 'V' */) as u16 };
+    let ctrl_state = unsafe { GetAsyncKeyState(VK_CONTROL as i32) as u16 };
+    if !window_focused {
+        // Drain the latched press bit while unfocused so Alt+Tab never triggers a stale paste.
+        *prev_down = false;
+        return false;
+    }
+    let ctrl_down = (ctrl_state & 0x8000) != 0;
+    let v_down = (v_state & 0x8000) != 0;
+    let v_pressed_since_last = (v_state & 0x0001) != 0;
+    let now_down = ctrl_down && v_down;
+    let triggered = (now_down && !*prev_down) || (ctrl_down && v_pressed_since_last && !*prev_down);
+    *prev_down = now_down;
+    triggered
+}
+
+#[cfg(not(windows))]
+fn poll_win32_ctrl_v_edge(_window_focused: bool, _prev_down: &mut bool) -> bool {
+    false
+}
+
+/// Read copied file paths (`CF_HDROP`) from the Windows clipboard (e.g., Ctrl+C on an image in Explorer).
+#[cfg(windows)]
+fn read_clipboard_file_paths() -> Vec<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    const CF_HDROP: u32 = 15;
+    let mut paths = Vec::new();
+    // SAFETY: Standard Win32 OpenClipboard -> GetClipboardData(CF_HDROP) -> DragQueryFileW -> CloseClipboard.
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return paths;
+        }
+        let handle = GetClipboardData(CF_HDROP);
+        if !handle.is_null() {
+            let hdrop = handle as HDROP;
+            let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0);
+            for idx in 0..count.min(32) {
+                let len = DragQueryFileW(hdrop, idx, std::ptr::null_mut(), 0);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let copied = DragQueryFileW(hdrop, idx, buf.as_mut_ptr(), len + 1);
+                if copied > 0 {
+                    let os = OsString::from_wide(&buf[..copied as usize]);
+                    let pb = PathBuf::from(os);
+                    if pb.is_file() {
+                        paths.push(pb);
+                    }
+                }
+            }
+        }
+        CloseClipboard();
+    }
+    paths
+}
+
+#[cfg(not(windows))]
+fn read_clipboard_file_paths() -> Vec<PathBuf> {
+    Vec::new()
+}
