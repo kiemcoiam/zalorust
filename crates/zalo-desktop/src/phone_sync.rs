@@ -22,7 +22,7 @@ use zalo_proto::sync_v2::{
     collect_unresolved_global_ids_in_chunk, collect_unresolved_global_ids_in_convs,
     decode_sync2_conversation_chunk, decode_sync2_message_chunk, decompress_sync_payload_bounded,
     decrypt_global_noise_ids, extract_sync_control_events, fetch_profiles_and_global_ids,
-    normalize_partition_id, random_sync_id, resolve_thread_global_partitions,
+    is_global_noised_id, normalize_partition_id, random_sync_id, resolve_thread_global_partitions,
     sync2_record_to_chat_message, Sync2ConversationRecord, Sync2QuerySpec, Sync2RequestType,
     SyncControlEvent, CMD_SYNC_ACK_DELETE, CMD_SYNC_MOBILE_WAKE_UP, CMD_SYNC_REQUEST,
     MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES, SYNC2_MAX_QUERIES_PER_REQUEST, SYNC2_MAX_TS_RANGE_END,
@@ -42,6 +42,8 @@ const MAX_SYNC_BLOB_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 const BATCH_STALL_TIMEOUT: Duration = Duration::from_secs(25);
 const DISCOVERY_CONFIRM_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_CONSECUTIVE_STALLS: u8 = 3;
+const MAX_CONV_DISCOVERY_PAGES: usize = 6;
+const CONV_DISCOVERY_PAGE_LIMIT: i64 = 1_000;
 const DAY_MS: i64 = 86_400_000;
 
 #[derive(Debug, Clone)]
@@ -64,7 +66,12 @@ pub struct PhoneSyncProgress {
 
 #[derive(Debug)]
 enum SyncPhase {
-    DiscoveringConversations,
+    DiscoveringConversations {
+        page_idx: usize,
+        current_to: i64,
+        page_received: usize,
+        page_min_ts: Option<u64>,
+    },
     FetchingMessages {
         remaining_batches: VecDeque<MessageBatchJob>,
         total_batches: usize,
@@ -221,7 +228,7 @@ impl PhoneSyncManager {
             partition: String::new(),
             from: 0,
             to: SYNC2_MAX_TS_RANGE_END,
-            limit: 1_000,
+            limit: CONV_DISCOVERY_PAGE_LIMIT,
         }];
         let body = build_sync_v2_ws_request(
             &req_id,
@@ -243,7 +250,12 @@ impl PhoneSyncManager {
         self.active = Some(ActiveSyncRun {
             sync_id,
             ek,
-            phase: SyncPhase::DiscoveringConversations,
+            phase: SyncPhase::DiscoveringConversations {
+                page_idx: 0,
+                current_to: SYNC2_MAX_TS_RANGE_END,
+                page_received: 0,
+                page_min_ts: None,
+            },
             max_conversations,
             session_record: None,
             pending_msg_batches: Vec::new(),
@@ -267,6 +279,89 @@ impl PhoneSyncManager {
             imported_messages: 0,
             status: "📱 Đã gửi lệnh đồng bộ! Hãy mở Zalo trên iPhone và bấm 'Đồng bộ ngay'..."
                 .into(),
+        })
+    }
+
+    /// Targeted, ultra-fast Sync V2 for a single conversation (friend or group) directly from iPhone.
+    pub async fn start_single_thread(
+        &mut self,
+        session: &Session,
+        store: &MessageStore,
+        ws_cmd_tx: &Option<tokio_mpsc::UnboundedSender<WsClientCmd>>,
+        thread_id: &str,
+        is_group: bool,
+        thread_name: &str,
+    ) -> Result<PhoneSyncProgress> {
+        if ws_cmd_tx.is_none() {
+            anyhow::bail!("WebSocket chưa trực tuyến — hãy đợi kết nối Zalo Online rồi thử lại.");
+        }
+        if let Some(prev) = self.active.take() {
+            self.send_dispose(ws_cmd_tx, &prev.sync_id, SYNC_DISPOSE_USER_CANCEL);
+        }
+
+        let own_uid = session.own_uid();
+        if !self.own_global_resolved && !own_uid.is_empty() {
+            let (own_g2l, own_names) =
+                fetch_profiles_and_global_ids(session, std::slice::from_ref(&own_uid)).await;
+            self.noise_map.extend(own_g2l);
+            self.name_cache.extend(own_names);
+            self.own_global_resolved = true;
+        }
+
+        let (partitions, extra_map) =
+            resolve_thread_global_partitions(session, &[(thread_id.to_string(), is_group)]).await;
+        self.noise_map.extend(extra_map);
+
+        let Some(partition) = partitions.into_iter().next() else {
+            anyhow::bail!(
+                "Không tra cứu được mã định danh đồng bộ (globalId) cho '{thread_name}'. Hãy thử bấm 'Tải nhanh tin mới' trước rồi thử lại."
+            );
+        };
+
+        self.ussidx = 0;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let cutoff_90d = (now_ms - 90 * DAY_MS).max(0);
+        let mut queue: VecDeque<MessageBatchJob> = VecDeque::new();
+        queue.push_back(MessageBatchJob {
+            partitions: vec![partition.clone()],
+            from_ts: cutoff_90d,
+            to_ts: SYNC2_MAX_TS_RANGE_END,
+            limit: 5_000,
+            stage_label: "90 ngày gần nhất",
+        });
+        queue.push_back(MessageBatchJob {
+            partitions: vec![partition],
+            from_ts: 0,
+            to_ts: cutoff_90d,
+            limit: 100_000,
+            stage_label: "lịch sử cũ hơn 90 ngày",
+        });
+        let total_batches = queue.len();
+        let first_batch = queue
+            .pop_front()
+            .ok_or_else(|| anyhow::anyhow!("empty single-thread batch"))?;
+        self.dispatch_message_batch(
+            store,
+            ws_cmd_tx,
+            first_batch,
+            queue,
+            total_batches,
+            0,
+            1,
+            0,
+            1,
+            0,
+            false,
+        )?;
+
+        Ok(PhoneSyncProgress {
+            running: true,
+            progress: 0.15,
+            discovered_convs: 1,
+            imported_messages: 0,
+            status: format!(
+                "📱 Đang kéo tin nhắn hội thoại '{thread_name}' từ iPhone (mở Zalo trên iPhone và bấm 'Đồng bộ ngay' nếu được hỏi)..."
+            ),
         })
     }
 
@@ -304,7 +399,7 @@ impl PhoneSyncManager {
                 r.sync_id.clone(),
                 r.last_activity_at.elapsed(),
                 r.wakeup_sent,
-                matches!(r.phase, SyncPhase::DiscoveringConversations),
+                matches!(r.phase, SyncPhase::DiscoveringConversations { .. }),
                 r.confirmed_by_phone,
                 self.estimate_progress(r),
                 r.discovered_conv_count,
@@ -312,7 +407,7 @@ impl PhoneSyncManager {
             )
         };
 
-        let threshold = if is_discovery && !confirmed {
+        let threshold = if !confirmed {
             DISCOVERY_CONFIRM_WAIT_TIMEOUT
         } else {
             BATCH_STALL_TIMEOUT
@@ -881,7 +976,7 @@ impl PhoneSyncManager {
         let is_conv_phase = self
             .active
             .as_ref()
-            .is_some_and(|r| matches!(r.phase, SyncPhase::DiscoveringConversations));
+            .is_some_and(|r| matches!(r.phase, SyncPhase::DiscoveringConversations { .. }));
 
         if is_conv_phase {
             if let Ok(conv_chunk) = decode_sync2_conversation_chunk(&decompressed) {
@@ -894,7 +989,28 @@ impl PhoneSyncManager {
                         let resolved = decrypt_global_noise_ids(session, &unresolved).await;
                         self.noise_map.extend(resolved);
                     }
+                    let chunk_len = conv_chunk.conversations.len();
+                    let chunk_min_ts = conv_chunk
+                        .conversations
+                        .iter()
+                        .map(|c| c.last_ts)
+                        .filter(|&ts| ts > 0)
+                        .min();
                     if let Some(ref mut r) = self.active {
+                        if let SyncPhase::DiscoveringConversations {
+                            ref mut page_received,
+                            ref mut page_min_ts,
+                            ..
+                        } = r.phase
+                        {
+                            *page_received += chunk_len;
+                            if let Some(mts) = chunk_min_ts {
+                                *page_min_ts = Some(match *page_min_ts {
+                                    Some(prev) => prev.min(mts),
+                                    None => mts,
+                                });
+                            }
+                        }
                         r.discovered_convs.extend(conv_chunk.conversations);
                         r.discovered_conv_count = r.discovered_convs.len();
                     }
@@ -1040,7 +1156,50 @@ impl PhoneSyncManager {
         tokio::time::sleep(Duration::from_millis(250)).await;
 
         match run.phase {
-            SyncPhase::DiscoveringConversations => {
+            SyncPhase::DiscoveringConversations {
+                page_idx,
+                current_to,
+                page_received,
+                page_min_ts,
+            } => {
+                // Paginate conversation discovery across multiple pages (matching Zalo PC)
+                // when iPhone returns a full page and user wants more conversations.
+                let want_more_pages = page_received >= 200
+                    && page_idx + 1 < MAX_CONV_DISCOVERY_PAGES
+                    && (run.max_conversations == 0
+                        || run.discovered_convs.len() < run.max_conversations);
+                if want_more_pages {
+                    if let Some(min_ts_u64) = page_min_ts {
+                        let min_ts = i64::try_from(min_ts_u64).unwrap_or(0);
+                        let next_to = if min_ts >= current_to {
+                            current_to.saturating_sub(1)
+                        } else {
+                            min_ts
+                        };
+                        if next_to > 0 {
+                            if let Ok(prog) = self.dispatch_discovery_page(
+                                store,
+                                ws_cmd_tx,
+                                page_idx + 1,
+                                next_to,
+                                run.max_conversations,
+                                run.discovered_convs,
+                                run.imported_messages,
+                            ) {
+                                return prog;
+                            }
+                            return PhoneSyncProgress {
+                                running: false,
+                                progress: 0.0,
+                                discovered_convs: run.discovered_conv_count,
+                                imported_messages: run.imported_messages,
+                                status: "✗ Mất kết nối WebSocket khi quét trang hội thoại tiếp theo."
+                                    .into(),
+                            };
+                        }
+                    }
+                }
+
                 // Pre-resolve own global ID before fetching messages so sent messages
                 // align to the RIGHT side across both 1-1 and group chats!
                 let own_uid = session.own_uid();
@@ -1055,26 +1214,48 @@ impl PhoneSyncManager {
 
                 // Sort discovered conversations newest-first and preserve the phone's exact
                 // raw global `conv_id` for Sync V2 partitions!
-                // CRITICAL: iPhone rejects local numeric thread IDs with `transfer_error err=999`;
-                // it requires `oneone/<raw_global_conv_id>` and `group/<raw_global_conv_id>`.
+                // CRITICAL: Do NOT drop discovered base32 global conversations just because
+                // `/api/gid/decrypt` hasn't resolved them yet — `conv_type` already tells us
+                // whether it's `group/` or `oneone/`!
                 run.discovered_convs
                     .sort_by_key(|a| std::cmp::Reverse(a.last_ts));
 
                 let mut seen_parts = HashSet::new();
+                let mut seen_local_tids = HashSet::new();
                 let mut partitions: Vec<String> = Vec::new();
                 for c in &run.discovered_convs {
-                    let Some((_tid, is_grp)) =
-                        normalize_partition_id(&c.conv_id, Some(c.conv_type), &self.noise_map)
-                    else {
-                        continue;
-                    };
                     let trimmed = c.conv_id.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let normalized =
+                        normalize_partition_id(trimmed, Some(c.conv_type), &self.noise_map);
                     let raw_bare = trimmed
-                        .strip_prefix("group_")
+                        .strip_prefix("group/")
+                        .or_else(|| trimmed.strip_prefix("group_"))
+                        .or_else(|| trimmed.strip_prefix("oneone/"))
+                        .or_else(|| trimmed.strip_prefix("oneone_"))
                         .or_else(|| trimmed.strip_prefix('g'))
                         .or_else(|| trimmed.strip_prefix('G'))
                         .unwrap_or(trimmed);
                     if raw_bare.is_empty() {
+                        continue;
+                    }
+                    // Skip raw local numeric IDs unless they actually came from a valid global ID;
+                    // numeric-only threads will be cleanly resolved to authentic `globalId` below.
+                    let is_grp = if let Some((ref tid, grp)) = normalized {
+                        seen_local_tids.insert(tid.clone());
+                        grp
+                    } else if is_global_noised_id(raw_bare) {
+                        c.conv_type == 2
+                            || trimmed.starts_with("group/")
+                            || trimmed.starts_with("group_")
+                            || trimmed.starts_with('g')
+                            || trimmed.starts_with('G')
+                    } else {
+                        continue;
+                    };
+                    if !is_global_noised_id(raw_bare) {
                         continue;
                     }
                     let p = if is_grp {
@@ -1087,14 +1268,23 @@ impl PhoneSyncManager {
                     }
                 }
 
-                // Fallback ONLY if phone returned empty conversation list: resolve authentic
-                // `globalId` via `getprofiles/v2` + `getmg-v2` (never raw local numeric IDs!).
-                if partitions.is_empty() {
-                    if let Ok(threads) = store.list_threads(120) {
-                        let pairs: Vec<(String, bool)> =
-                            threads.into_iter().map(|t| (t.id, t.is_group)).collect();
+                // ALWAYS merge known friends & groups from local SQLite directory (matching Zalo PC!),
+                // NOT only when `partitions.is_empty()` — because iPhone's Conversation discovery
+                // often omits older/1-1 chats (like a friend you chatted with a few days ago).
+                let dir_limit = if run.max_conversations == 0 {
+                    2000
+                } else {
+                    run.max_conversations.max(200)
+                };
+                if let Ok(threads) = store.list_threads(dir_limit) {
+                    let missing_pairs: Vec<(String, bool)> = threads
+                        .into_iter()
+                        .filter(|t| !seen_local_tids.contains(&t.id))
+                        .map(|t| (t.id, t.is_group))
+                        .collect();
+                    if !missing_pairs.is_empty() {
                         let (resolved_parts, extra_map) =
-                            resolve_thread_global_partitions(session, &pairs).await;
+                            resolve_thread_global_partitions(session, &missing_pairs).await;
                         self.noise_map.extend(extra_map);
                         for p in resolved_parts {
                             if seen_parts.insert(p.clone()) {
@@ -1110,20 +1300,20 @@ impl PhoneSyncManager {
 
                 let total_convs = partitions.len();
 
-                // Build newest-first time windows so EVERY chat gets recent 90 days FIRST
-                // (never jumping straight from old 2025/May history to today!),
-                // then 3-12 months ago, then older archives.
+                // Fast-first 3-stage sync (matching Zalo PC):
+                // Stage 1: Latest 30 messages for EVERY conversation FIRST (~20–60s so every friend/group appears immediately!)
+                // Stage 2: Full last 90 days
+                // Stage 3: Full older history (> 90 days)
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 let cutoff_90d = (now_ms - 90 * DAY_MS).max(0);
-                let cutoff_365d = (now_ms - 365 * DAY_MS).max(0);
-                let windows: [(&'static str, i64, i64, i64); 3] = [
-                    ("90 ngày gần nhất", cutoff_90d, SYNC2_MAX_TS_RANGE_END, 5_000),
-                    ("3–12 tháng trước", cutoff_365d, cutoff_90d, 20_000),
-                    ("lịch sử cũ hơn 1 năm", 0, cutoff_365d, 100_000),
+                let stages: [(&'static str, i64, i64, i64); 3] = [
+                    ("⚡ 30 tin mới nhất mỗi hội thoại", 0, SYNC2_MAX_TS_RANGE_END, 30),
+                    ("📥 90 ngày gần nhất", cutoff_90d, SYNC2_MAX_TS_RANGE_END, 5_000),
+                    ("📚 lịch sử cũ hơn 90 ngày", 0, cutoff_90d, 100_000),
                 ];
 
                 let mut queue: VecDeque<MessageBatchJob> = VecDeque::new();
-                for (stage_label, from_ts, to_ts, limit) in windows {
+                for (stage_label, from_ts, to_ts, limit) in stages {
                     for chunk in partitions.chunks(SYNC2_MAX_QUERIES_PER_REQUEST) {
                         queue.push_back(MessageBatchJob {
                             partitions: chunk.to_vec(),
@@ -1149,6 +1339,7 @@ impl PhoneSyncManager {
                         run.imported_messages,
                         run.max_conversations,
                         run.consecutive_stalls,
+                        true,
                     ) {
                         return PhoneSyncProgress {
                             running: false,
@@ -1160,11 +1351,11 @@ impl PhoneSyncManager {
                     }
                     return PhoneSyncProgress {
                         running: true,
-                        progress: 0.25,
+                        progress: 0.20,
                         discovered_convs: total_convs,
                         imported_messages: run.imported_messages,
                         status: format!(
-                            "📥 Đã tìm thấy {total_convs} hội thoại — đang kéo {stage_lbl} (lô 1/{total_batches})..."
+                            "📥 Đã gom {total_convs} hội thoại (iPhone + danh bạ) — đang kéo {stage_lbl} (lô 1/{total_batches})..."
                         ),
                     };
                 }
@@ -1200,6 +1391,7 @@ impl PhoneSyncManager {
                         run.imported_messages,
                         run.max_conversations,
                         run.consecutive_stalls,
+                        true,
                     ) {
                         return PhoneSyncProgress {
                             running: false,
@@ -1209,10 +1401,10 @@ impl PhoneSyncManager {
                             status: format!("✗ Lỗi gửi lô tiếp theo: {e}"),
                         };
                     }
-                    let frac = 0.25 + 0.70 * (done_batches as f32 / total_batches.max(1) as f32);
+                    let frac = 0.20 + 0.75 * (done_batches as f32 / total_batches.max(1) as f32);
                     return PhoneSyncProgress {
                         running: true,
-                        progress: frac.clamp(0.25, 0.95),
+                        progress: frac.clamp(0.20, 0.96),
                         discovered_convs: run.discovered_conv_count,
                         imported_messages: run.imported_messages,
                         status: format!(
@@ -1238,6 +1430,87 @@ impl PhoneSyncManager {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn dispatch_discovery_page(
+        &mut self,
+        store: &MessageStore,
+        ws_cmd_tx: &Option<tokio_mpsc::UnboundedSender<WsClientCmd>>,
+        page_idx: usize,
+        current_to: i64,
+        max_conversations: usize,
+        discovered_convs: Vec<Sync2ConversationRecord>,
+        imported_messages: usize,
+    ) -> Result<PhoneSyncProgress> {
+        let Some(ref tx) = ws_cmd_tx else {
+            anyhow::bail!("WebSocket mất kết nối");
+        };
+        let ik = Self::load_or_create_ik(store)?;
+        let ek = SyncCurveKeyPair::generate();
+        let sync_id = random_sync_id(32);
+        let current_ussidx = self.ussidx;
+        self.ussidx = self.ussidx.wrapping_add(1);
+        let req_id = self.next_req_id("s590c");
+        let queries = vec![Sync2QuerySpec {
+            partition: String::new(),
+            from: 0,
+            to: current_to,
+            limit: CONV_DISCOVERY_PAGE_LIMIT,
+        }];
+        let body = build_sync_v2_ws_request(
+            &req_id,
+            &sync_id,
+            &ik.public_key_base64(),
+            &ek.public_key_base64(),
+            &self.temp_key,
+            "ZaloBT-PC",
+            Sync2RequestType::Conversation,
+            current_ussidx,
+            &queries,
+        );
+        tx.send(WsClientCmd::SendJson {
+            cmd: CMD_SYNC_REQUEST,
+            sub_cmd: 0,
+            body,
+        })?;
+
+        let discovered_conv_count = discovered_convs.len();
+        self.active = Some(ActiveSyncRun {
+            sync_id,
+            ek,
+            phase: SyncPhase::DiscoveringConversations {
+                page_idx,
+                current_to,
+                page_received: 0,
+                page_min_ts: None,
+            },
+            max_conversations,
+            session_record: None,
+            pending_msg_batches: Vec::new(),
+            seen_urls: HashSet::new(),
+            responsed_indices: HashSet::new(),
+            expected_total_batches: None,
+            saw_unindexed_last: false,
+            confirmed_by_phone: true,
+            last_activity_at: Instant::now(),
+            wakeup_sent: false,
+            consecutive_stalls: 0,
+            discovered_convs,
+            discovered_conv_count,
+            imported_messages,
+        });
+
+        Ok(PhoneSyncProgress {
+            running: true,
+            progress: (0.12 + (page_idx as f32) * 0.015).min(0.19),
+            discovered_convs: discovered_conv_count,
+            imported_messages,
+            status: format!(
+                "🔎 Đang quét danh sách hội thoại trên iPhone (trang {}, đã tìm thấy {discovered_conv_count} hội thoại)...",
+                page_idx + 1
+            ),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_message_batch(
         &mut self,
         store: &MessageStore,
@@ -1250,6 +1523,7 @@ impl PhoneSyncManager {
         imported_messages: usize,
         max_conversations: usize,
         consecutive_stalls: u8,
+        confirmed_by_phone: bool,
     ) -> Result<()> {
         let Some(ref tx) = ws_cmd_tx else {
             anyhow::bail!("WebSocket mất kết nối");
@@ -1305,7 +1579,7 @@ impl PhoneSyncManager {
             responsed_indices: HashSet::new(),
             expected_total_batches: None,
             saw_unindexed_last: false,
-            confirmed_by_phone: true,
+            confirmed_by_phone,
             last_activity_at: Instant::now(),
             wakeup_sent: false,
             consecutive_stalls,
@@ -1318,14 +1592,16 @@ impl PhoneSyncManager {
 
     fn estimate_progress(&self, run: &ActiveSyncRun) -> f32 {
         match &run.phase {
-            SyncPhase::DiscoveringConversations => 0.20,
+            SyncPhase::DiscoveringConversations { page_idx, .. } => {
+                (0.12 + (*page_idx as f32) * 0.015).min(0.19)
+            }
             SyncPhase::FetchingMessages {
                 total_batches,
                 completed_batches,
                 ..
             } => {
                 let frac = (*completed_batches as f32 + 0.5) / (*total_batches).max(1) as f32;
-                (0.25 + 0.70 * frac).clamp(0.25, 0.96)
+                (0.20 + 0.75 * frac).clamp(0.20, 0.96)
             }
         }
     }

@@ -1840,12 +1840,87 @@ impl ZaloApp {
                                     });
                                     self.messages_limit = self.messages_limit.saturating_add(200).min(5000);
                                 }
+
+                                let can_sync_one = matches!(self.ws_status, LinkStatus::Online)
+                                    && !self.phone_sync_progress.running;
+                                if ui
+                                    .add_enabled(
+                                        can_sync_one,
+                                        Button::new(
+                                            RichText::new("📱 Đồng bộ iPhone").size(12.5),
+                                        )
+                                        .corner_radius(CornerRadius::same(8)),
+                                    )
+                                    .on_hover_text(
+                                        "Kéo trực tiếp lịch sử hội thoại này từ Zalo trên iPhone (chỉ mất vài giây)",
+                                    )
+                                    .clicked()
+                                {
+                                    self.phone_sync_progress.running = true;
+                                    self.phone_sync_progress.progress = 0.08;
+                                    self.phone_sync_progress.status = format!(
+                                        "⏳ Đang chuẩn bị đồng bộ '{thread_title}' từ iPhone..."
+                                    );
+                                    let _ = self.worker.cmd_tx.send(
+                                        UiCommand::StartSingleThreadPhoneSync {
+                                            thread_id: tid.clone(),
+                                            is_group,
+                                            name: thread_title.clone(),
+                                        },
+                                    );
+                                }
                             });
                         });
                         for cp in header_emoji_reqs {
                             self.ensure_emoji_requested(&cp);
                         }
                     });
+
+                // Live compact Phone Sync progress bar directly inside Chat view while syncing
+                if self.phone_sync_progress.running {
+                    let sync_frame = Frame::new()
+                        .fill(p.input_bg)
+                        .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.35)))
+                        .inner_margin(Margin::symmetric(14, 6));
+                    egui::TopBottomPanel::top("chat_phone_sync_bar")
+                        .frame(sync_frame)
+                        .show_inside(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::ProgressBar::new(self.phone_sync_progress.progress)
+                                        .desired_width(110.0)
+                                        .show_percentage()
+                                        .animate(true),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&self.phone_sync_progress.status)
+                                            .small()
+                                            .color(p.text_primary),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new("⏹ Dừng")
+                                                    .small()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(p.badge_red),
+                                        )
+                                        .clicked()
+                                    {
+                                        let _ = self
+                                            .worker
+                                            .cmd_tx
+                                            .send(UiCommand::CancelPhoneSync);
+                                    }
+                                });
+                            });
+                        });
+                }
 
                 // Optional Pinned Message Banner right below thread header
                 if let Some((pin_sender, pin_preview)) = self.pinned_banners.get(&tid).cloned() {
@@ -5906,6 +5981,15 @@ fn attach_thread_context_menu(
         }
         if thread.unread_count > 0 && ui.button("✓ Đánh dấu đã đọc").clicked() {
             cmds.push(UiCommand::MarkThreadRead(thread.id.clone()));
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.button("📱 Đồng bộ hội thoại này từ iPhone").clicked() {
+            cmds.push(UiCommand::StartSingleThreadPhoneSync {
+                thread_id: thread.id.clone(),
+                is_group: thread.is_group,
+                name: thread.name.clone(),
+            });
             ui.close_menu();
         }
     });

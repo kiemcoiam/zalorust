@@ -44,6 +44,71 @@ fn default_data_dir() -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
+struct SingleInstanceGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Valid mutex handle returned by CreateMutexW.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Acquire a per-user Windows named mutex so launching a second ZaloBT GUI window
+/// simply brings the existing window to the foreground instead of colliding on SQLite.
+#[cfg(target_os = "windows")]
+fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    let name: Vec<u16> = OsStr::new("Local\\ZaloBT_Desktop_SingleInstance_v1")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: Valid null-terminated UTF-16 mutex name.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Some(SingleInstanceGuard(std::ptr::null_mut()));
+    }
+    // SAFETY: Standard Win32 error check immediately following CreateMutexW.
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let title: Vec<u16> = OsStr::new(&format!("ZaloBT v{}", updater::CURRENT_VERSION))
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: Valid null-terminated UTF-16 window title; FindWindowW handles null gracefully.
+        unsafe {
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_SHOW);
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+        }
+        return None;
+    }
+    Some(SingleInstanceGuard(handle))
+}
+
+#[cfg(not(target_os = "windows"))]
+struct SingleInstanceGuard;
+
+#[cfg(not(target_os = "windows"))]
+fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
+    Some(SingleInstanceGuard)
+}
+
+#[cfg(target_os = "windows")]
 fn attach_parent_console_if_cli() {
     use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
     // SAFETY: Standard Win32 call allowing GUI-subsystem release exe to print to parent PowerShell/CMD when invoked with CLI flags.
@@ -113,6 +178,12 @@ fn main() -> Result<()> {
         ));
     }
 
+    // Prevent two GUI instances from fighting over SQLite lock; bring existing window up instead.
+    let _single_instance = match try_acquire_single_instance() {
+        Some(guard) => guard,
+        None => return Ok(()),
+    };
+
     // Default: Launch ultra-lightweight egui native desktop window
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -123,12 +194,18 @@ fn main() -> Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let res = eframe::run_native(
         "ZaloBT",
         options,
         Box::new(move |cc| Ok(Box::new(app::ZaloApp::new(cc, data_dir)))),
     )
-    .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
+    .map_err(|e| anyhow::anyhow!("eframe error: {e}"));
+    // Drop mutex before hard exit so an auto-update installer can immediately launch the new version.
+    drop(_single_instance);
+    if res.is_ok() {
+        std::process::exit(0);
+    }
+    res
 }
 
 fn build_window_icon() -> egui::IconData {

@@ -184,6 +184,11 @@ pub enum UiCommand {
     StartPhoneSync {
         max_conversations: usize,
     },
+    StartSingleThreadPhoneSync {
+        thread_id: String,
+        is_group: bool,
+        name: String,
+    },
     CancelPhoneSync,
     ApplySenderRepair {
         global_to_local: HashMap<String, String>,
@@ -2070,6 +2075,39 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                     }
                                     Err(e) => {
                                         let msg = format!("Không bắt đầu được đồng bộ điện thoại: {e}");
+                                        emit(WorkerEvent::Error(msg.clone()));
+                                        emit(WorkerEvent::PhoneSyncUpdated(PhoneSyncProgress {
+                                            running: false,
+                                            progress: 0.0,
+                                            discovered_convs: 0,
+                                            imported_messages: 0,
+                                            status: msg,
+                                        }));
+                                    }
+                                }
+                            }
+                            UiCommand::StartSingleThreadPhoneSync {
+                                thread_id,
+                                is_group,
+                                name,
+                            } => {
+                                match phone_sync
+                                    .start_single_thread(
+                                        &session,
+                                        &store,
+                                        &ws_cmd_tx,
+                                        &thread_id,
+                                        is_group,
+                                        &name,
+                                    )
+                                    .await
+                                {
+                                    Ok(prog) => {
+                                        emit(WorkerEvent::StatusBanner(prog.status.clone()));
+                                        emit(WorkerEvent::PhoneSyncUpdated(prog));
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("Không đồng bộ được '{name}' từ iPhone: {e}");
                                         emit(WorkerEvent::Error(msg.clone()));
                                         emit(WorkerEvent::PhoneSyncUpdated(PhoneSyncProgress {
                                             running: false,
