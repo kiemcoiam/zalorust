@@ -1,7 +1,7 @@
 # ZaloBT — Bảo Thuận (formerly ZaloRust) — Tài liệu Bàn giao & Lộ trình
 
 > **Cập nhật:** 2026-12-25  
-> **Phiên bản mới nhất đã phát hành:** **ZaloBT — Bảo Thuận `v0.3.2`** (`https://github.com/kiemcoiam/zalorust/releases/tag/v0.3.2`)  
+> **Phiên bản mới nhất đã phát hành:** **ZaloBT — Bảo Thuận `v0.3.3`** (`https://github.com/kiemcoiam/zalorust/releases/tag/v0.3.3`)  
 > **GitHub Repository:** `https://github.com/kiemcoiam/zalorust` (nhánh `main`, đã xác thực `gh` CLI tài khoản `kiemcoiam`)  
 > **Workspace:** `D:\app\zalorust`  
 > **Dữ liệu người dùng đang chạy live:** `%LOCALAPPDATA%\zalorust\ZaloRust\data\` (`messages.db`: ~362.800+ tin nhắn / 1.337+ hội thoại gồm 1.136 bạn bè, 201 nhóm, 453 sinh nhật; `session.dat` bọc DPAPI; `config.toml` đã kết nối Google Drive 5TB `ZaloRust_E2EE_Vault`, `media_cache`, `emoji_cache` — **TUYỆT ĐỐI KHÔNG xóa `messages.db` hoặc `D:\app\zalorust\test_data\messages.db`**)  
@@ -9,13 +9,13 @@
 
 ---
 
-## 1. Trạng thái hiện tại — **Hoàn thành Phase 1 → Phase 4 & Chuỗi nâng cấp ZaloBT (`v0.1.0` → `v0.3.2`)**
+## 1. Trạng thái hiện tại — **Hoàn thành Phase 1 → Phase 4 & Chuỗi nâng cấp ZaloBT (`v0.1.0` → `v0.3.3`)**
 
 - **Chất lượng kiểm thử mới nhất (6 crates):**
-  - `cargo test --workspace`: **67/67 unit tests PASS** (`zalo-proto`: 37, `zalo-sync`: 11, `zalo-desktop`: 9, `zalo-store`: 9, `zalo-daemon`: 1), **0 warnings**
+  - `cargo test --workspace`: **71/71 unit tests PASS** (`zalo-proto`: 38, `zalo-desktop`: 12, `zalo-sync`: 11, `zalo-store`: 9, `zalo-daemon`: 1), **0 warnings**
   - `cargo check -p zalo-ffi`: **PASS sạch** (`zalo-proto`, `zalo-store`, `zalo-sync` giữ nguyên **0 phụ thuộc** UI/Win32).
-  - **Hiệu năng đo thực tế bản Release:** 0% CPU idle (toàn bộ Dashboard Bento 3 tầng, biểu đồ 7 ngày và Danh bạ `show_rows` vẽ tĩnh, không animation loop nền), RAM thấp, khởi động < 1ms SQLite WAL (`heal_duplicate_local_media` dùng Primary Key B-tree range scan).
-  - **Phát hành tự động & Auto-Update SHA-256:** Đã nghiệm thu chạy thực tế thành công (`v0.1.1` → `v0.3.2`) qua GitHub Releases API (`https://api.github.com/repos/kiemcoiam/zalorust/releases/latest`), cài đặt im lặng bằng Inno Setup 6 (`ZaloBT-Setup-{version}-x86_64.exe`, giữ nguyên `AppId` và `%LocalAppData%\zalorust\ZaloRust\data`).
+  - **Hiệu năng đo thực tế bản Release:** 0% CPU idle (toàn bộ Dashboard Bento 3 tầng, biểu đồ 7 ngày và Danh bạ `show_rows` vẽ tĩnh, không animation loop nền), RAM thấp, khởi động < 1ms SQLite WAL (`heal_duplicate_local_media` dùng Primary Key B-tree range scan; tự mở khóa Kho E2EE DPAPI chạy trên luồng nền không chặn UI).
+  - **Phát hành tự động & Auto-Update SHA-256:** Đã nghiệm thu chạy thực tế thành công (`v0.1.1` → `v0.3.3`) qua GitHub Releases API (`https://api.github.com/repos/kiemcoiam/zalorust/releases/latest`), cài đặt im lặng bằng Inno Setup 6 (`ZaloBT-Setup-{version}-x86_64.exe`, giữ nguyên `AppId` và `%LocalAppData%\zalorust\ZaloRust\data`).
 
 ### Lịch sử các phiên bản đã phát hành & nghiệm thu
 
@@ -37,6 +37,7 @@
 | `v0.3.0` | `080ae9a` | **Tab `👥 Danh bạ` mới (`Alt+3`)** (Bạn bè A–Z, Nhóm, Sinh nhật sắp tới + nút Đồng bộ danh bạ & Avatar); **sửa triệt để đồng bộ Avatar** (bỏ giới hạn 45 hội thoại đầu, tải lười theo viewport, tự bù avatar/tên/ngày sinh qua `getprofiles/v2`, tự tải lại nhóm thiếu avatar, nâng `http://`→`https://`, trần 2MB, retry khi lỗi mạng); thêm **⭐ Lưu tin nhắn thành Việc cần làm** trên Dashboard, **📝 Bản nháp tự động (Auto-Draft)** theo từng hội thoại, **🔵 Đánh dấu chưa đọc lại**. |
 | `v0.3.1` | `d54443c` | **Đồng bộ trạng thái Đã đọc (Seen) 2 chiều giữa Máy tính & iPhone**: gửi `seenv2` (`/api/message/seenv2` & `/api/group/seenv2`) chạy ngầm khi mở/đọc tin trên desktop; bắt sự kiện WebSocket `seen`/`unread` (`cmd 502/504/522/524` + control `601/602/603`) và tự xóa chấm chưa đọc khi nhận tin vừa trả lời từ iPhone. |
 | `v0.3.2` | `86d2115` | **Sửa lỗi trắng danh sách Bạn bè trong `👥 Danh bạ`** bằng virtualized **`ScrollArea::show_rows`** (mượt 60fps trên 1.136 bạn bè); **hiển thị `@tag` (Mention) nổi bật kiểu link** (in đậm, đổi màu, gạch chân khi hover, nhận tên tiếng Việt nhiều từ từ danh bạ, bỏ qua email, bấm vào mở thẳng chat 1-1). |
+| `v0.3.3` | `02032c6` | **Gõ `@` Mention Autocomplete + gửi chuẩn Zalo `mentionInfo` (`/api/group/mention`)**: popup gợi ý `@All` + thành viên nhóm (`memVerList` + người gửi gần đây SQLite), chọn `↑↓` + `Enter`/`Tab` hoặc click, tính đúng `pos`/`len` theo UTF-16 để iPhone nhận thông báo nhắc tên thật; **Gõ `/` Tin nhắn mẫu nhanh (Quick Replies)** + quản lý thêm/sửa/xóa ngay trong Cài đặt (`config.toml`); **Tự động mở khóa Kho E2EE qua Windows DPAPI** (lưu mật khẩu bọc DPAPI an toàn trên máy, tự mở khóa nền lúc khởi động & tự đồng bộ Google Drive 5TB). |
 
 ---
 
@@ -53,18 +54,13 @@
 
 ## 3. Hạng mục ưu tiên cho phiên làm việc tiếp theo (Backlog)
 
-1. **🔥 Ưu tiên #1 — Gõ `@` để tag thành viên trong ô soạn tin (Mention Autocomplete + gửi đúng chuẩn Zalo `mentions`):**
-   - Hiện tại đã hiển thị `@tag` nổi bật & bấm mở chat 1-1, nhưng **chưa có popup gợi ý khi gõ `@` trong ô soạn tin** và chưa gửi kèm mảng `mentions` (`pos`, `len`, `uid`, `type`) lên Zalo API (`/api/group/mention` hoặc `mentions` trong `send_group_message`) để phía iPhone/người nhận hiện thông báo `@nhắc tên` thật.
-   - Thiết kế: Khi gõ `@` trong nhóm, bật popup nhỏ ngay trên ô soạn tin liệt kê `@All (Tất cả)` + thành viên nhóm (lấy từ `getGroupInfo` / người gửi gần đây trong nhóm + danh bạ), lọc theo từ gõ sau `@`, chọn bằng `↑↓` + `Enter`/`Tab` (hoặc click), lưu danh sách `(uid, pos, len)` để gửi chuẩn Zalo mention payload.
-2. **🔥 Ưu tiên #2 — Gõ `/` để chèn Tin nhắn mẫu / Gõ tắt nhanh (Quick Replies / Slash Commands):**
-   - Khi gõ `/` ở đầu ô soạn tin, bật popup gợi ý các câu mẫu hay dùng (VD: `/stk`, `/dc`, `/baohang`, `/chao`...) chọn bằng `↑↓` + `Enter`/`Tab` để chèn nhanh.
-   - Cho phép thêm/sửa/xóa danh sách gõ tắt ngay trong tab **Cài đặt** (lưu gọn trong `config.toml`, 0% CPU idle).
-3. **Nghiệm thu nhanh `v0.3.2` trên máy người dùng:**
-   - Kiểm tra tab `👥 Danh bạ` (1.136 bạn bè cuộn mượt), `@tag` nổi bật bấm mở chat 1-1, đồng bộ Đã đọc 2 chiều với iPhone (`v0.3.1`), và kiểm tra xem còn lỗi nhỏ nào với `seenv2` / WS `seen` thực tế từ iPhone không.
-4. **Các nâng cấp tiếp theo (nếu cần):**
+1. **Nghiệm thu nhanh `v0.3.3` trên máy người dùng:**
+   - Thử gõ `@` trong nhóm (`@All` + thành viên nhóm) và xác nhận phía iPhone hiện nổi bật & nhận thông báo nhắc tên thật.
+   - Thử gõ `/` đầu dòng để chèn Tin nhắn mẫu nhanh và thêm/sửa mẫu trong Cài đặt.
+   - Mở khóa Kho E2EE 1 lần (để mặc định tick **Tự động mở khóa Windows DPAPI**), tắt mở lại app xác nhận Kho E2EE tự mở khóa & đẩy nền Google Drive 5TB.
+2. **Các nâng cấp tiếp theo (nếu cần):**
    - **Thư mục phân loại hội thoại (Chat Folders)** cục bộ (`Kho / Công việc`, `Khách hàng`, `Gia đình`).
    - **Khóa nhanh màn hình (`Ctrl+L` Privacy Lock)** khi rời bàn làm việc.
-   - **Ghi nhớ mật khẩu Vault E2EE bằng Windows DPAPI** để tự mở khóa & đẩy nền lên Google Drive 5TB.
    - **Chế độ Chống thu hồi tin nhắn (Anti-Recall)** giữ bản gốc kèm nhãn nhỏ.
    - **Phát voice (`chat.voice`) inline** & lọc tìm kiếm FTS5 theo loại tệp/ngày.
 
