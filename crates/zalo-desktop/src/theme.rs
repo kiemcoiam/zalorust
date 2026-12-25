@@ -935,6 +935,19 @@ pub fn reaction_style(key: &str) -> (&'static str, Color32) {
     }
 }
 
+/// Human-readable Vietnamese label for each Zalo reaction key.
+pub fn reaction_label(key: &str) -> &'static str {
+    match key {
+        "heart" => "Tim",
+        "like" => "Thích",
+        "haha" => "Haha",
+        "wow" => "Wow",
+        "sad" => "Buồn",
+        "angry" => "Phẫn nộ",
+        _ => "Cảm xúc",
+    }
+}
+
 /// Convert native Zalo emoticon shortcodes (`/-strong`, `/-heart`, etc.) to readable glyphs.
 pub fn format_zalo_emoticons(input: &str) -> String {
     if !input.contains("/-") {

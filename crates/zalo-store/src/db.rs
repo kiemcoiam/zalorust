@@ -1158,7 +1158,13 @@ pub fn format_sidebar_preview(
         Ok(())
     }
 
-    pub fn add_reaction_local(&self, msg_id: &str, reaction_key: &str) -> Result<()> {
+    pub fn add_reaction_local(
+        &self,
+        msg_id: &str,
+        reaction_key: &str,
+        actor_uid: Option<&str>,
+        actor_name: Option<&str>,
+    ) -> Result<()> {
         let existing: Option<String> = self
             .conn
             .query_row(
@@ -1168,12 +1174,13 @@ pub fn format_sidebar_preview(
             )
             .optional()?
             .flatten();
-        let mut counts: HashMap<String, i64> = existing
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-        *counts.entry(reaction_key.to_string()).or_insert(0) += 1;
-        let updated = serde_json::to_string(&counts)?;
+        let updated = crate::models::mutate_reactions_json(
+            existing.as_deref(),
+            reaction_key,
+            actor_uid,
+            actor_name,
+            false,
+        );
         self.conn.execute(
             "UPDATE messages SET reactions_json = ?2 WHERE msg_id = ?1",
             params![msg_id, updated],
@@ -1264,6 +1271,8 @@ pub fn format_sidebar_preview(
         target_msg_id: &str,
         target_cli_msg_id: &str,
         reaction_key: &str,
+        actor_uid: Option<&str>,
+        actor_name: Option<&str>,
         is_remove: bool,
         preview_text: Option<&str>,
         ts_ms: i64,
@@ -1299,21 +1308,13 @@ pub fn format_sidebar_preview(
         let mut target_is_own_msg = false;
         if let Some((real_msg_id, is_self, existing)) = found {
             target_is_own_msg = is_self;
-            let mut counts: HashMap<String, i64> = existing
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_default();
-            if is_remove {
-                if let Some(c) = counts.get_mut(reaction_key) {
-                    *c = (*c - 1).max(0);
-                    if *c == 0 {
-                        counts.remove(reaction_key);
-                    }
-                }
-            } else {
-                *counts.entry(reaction_key.to_string()).or_insert(0) += 1;
-            }
-            let updated = serde_json::to_string(&counts)?;
+            let updated = crate::models::mutate_reactions_json(
+                existing.as_deref(),
+                reaction_key,
+                actor_uid,
+                actor_name,
+                is_remove,
+            );
             self.conn.execute(
                 "UPDATE messages SET reactions_json = ?2 WHERE msg_id = ?1",
                 params![real_msg_id, updated],
@@ -2489,5 +2490,65 @@ mod tests {
         assert_eq!(senders[0].1, "Bình");
         assert_eq!(senders[1].0, "1001");
         assert_eq!(senders[1].1, "An");
+    }
+
+    #[test]
+    fn rich_reactions_preserve_legacy_and_track_actors() {
+        // Legacy integer format parses cleanly
+        let legacy = crate::models::parse_reactions_json(r#"{"heart":2,"like":1}"#);
+        assert_eq!(legacy.len(), 2);
+        assert_eq!(legacy[0].key, "heart");
+        assert_eq!(legacy[0].count, 2);
+        assert!(legacy[0].users.is_empty());
+
+        // Upgrading a legacy entry adds the new reactor while preserving total count
+        let upgraded = crate::models::mutate_reactions_json(
+            Some(r#"{"heart":1}"#),
+            "heart",
+            Some("u_em"),
+            Some("Em"),
+            false,
+        );
+        let parsed = crate::models::parse_reactions_json(&upgraded);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].count, 2);
+        assert_eq!(parsed[0].users.len(), 1);
+        assert_eq!(parsed[0].users[0].name, "Em");
+        assert_eq!(parsed[0].users[0].count, 1);
+
+        // Second tap from same user increments their per-user count; another user appends
+        let after_second = crate::models::mutate_reactions_json(
+            Some(&upgraded),
+            "heart",
+            Some("u_em"),
+            Some("Em💕"),
+            false,
+        );
+        let after_self = crate::models::mutate_reactions_json(
+            Some(&after_second),
+            "heart",
+            Some("u_me"),
+            Some("Bạn"),
+            false,
+        );
+        let p2 = crate::models::parse_reactions_json(&after_self);
+        assert_eq!(p2[0].count, 4);
+        assert_eq!(p2[0].users.len(), 2);
+        assert_eq!(p2[0].users[0].name, "Em💕");
+        assert_eq!(p2[0].users[0].count, 2);
+        assert_eq!(p2[0].users[1].name, "Bạn");
+        assert_eq!(p2[0].users[1].count, 1);
+
+        // Removing decrements cleanly
+        let after_rem = crate::models::mutate_reactions_json(
+            Some(&after_self),
+            "heart",
+            Some("u_me"),
+            Some("Bạn"),
+            true,
+        );
+        let p3 = crate::models::parse_reactions_json(&after_rem);
+        assert_eq!(p3[0].count, 3);
+        assert_eq!(p3[0].users.len(), 1);
     }
 }

@@ -1,7 +1,7 @@
 # ZaloBT — Bảo Thuận (formerly ZaloRust) — Tài liệu Bàn giao & Lộ trình
 
 > **Cập nhật:** 2026-12-25  
-> **Phiên bản mới nhất đã phát hành:** **ZaloBT — Bảo Thuận `v0.3.3`** (`https://github.com/kiemcoiam/zalorust/releases/tag/v0.3.3`)  
+> **Phiên bản mới nhất đã phát hành:** **ZaloBT — Bảo Thuận `v0.3.4`** (`https://github.com/kiemcoiam/zalorust/releases/tag/v0.3.4`)  
 > **GitHub Repository:** `https://github.com/kiemcoiam/zalorust` (nhánh `main`, đã xác thực `gh` CLI tài khoản `kiemcoiam`)  
 > **Workspace:** `D:\app\zalorust`  
 > **Dữ liệu người dùng đang chạy live:** `%LOCALAPPDATA%\zalorust\ZaloRust\data\` (`messages.db`: ~362.800+ tin nhắn / 1.337+ hội thoại gồm 1.136 bạn bè, 201 nhóm, 453 sinh nhật; `session.dat` bọc DPAPI; `config.toml` đã kết nối Google Drive 5TB `ZaloRust_E2EE_Vault`, `media_cache`, `emoji_cache` — **TUYỆT ĐỐI KHÔNG xóa `messages.db` hoặc `D:\app\zalorust\test_data\messages.db`**)  
@@ -9,13 +9,13 @@
 
 ---
 
-## 1. Trạng thái hiện tại — **Hoàn thành Phase 1 → Phase 4 & Chuỗi nâng cấp ZaloBT (`v0.1.0` → `v0.3.3`)**
+## 1. Trạng thái hiện tại — **Hoàn thành Phase 1 → Phase 4 & Chuỗi nâng cấp ZaloBT (`v0.1.0` → `v0.3.4`)**
 
 - **Chất lượng kiểm thử mới nhất (6 crates):**
-  - `cargo test --workspace`: **71/71 unit tests PASS** (`zalo-proto`: 38, `zalo-desktop`: 12, `zalo-sync`: 11, `zalo-store`: 9, `zalo-daemon`: 1), **0 warnings**
+  - `cargo test --workspace`: **74/74 unit tests PASS** (`zalo-proto`: 38, `zalo-desktop`: 14, `zalo-sync`: 11, `zalo-store`: 10, `zalo-daemon`: 1), **0 warnings**
   - `cargo check -p zalo-ffi`: **PASS sạch** (`zalo-proto`, `zalo-store`, `zalo-sync` giữ nguyên **0 phụ thuộc** UI/Win32).
   - **Hiệu năng đo thực tế bản Release:** 0% CPU idle (toàn bộ Dashboard Bento 3 tầng, biểu đồ 7 ngày và Danh bạ `show_rows` vẽ tĩnh, không animation loop nền), RAM thấp, khởi động < 1ms SQLite WAL (`heal_duplicate_local_media` dùng Primary Key B-tree range scan; tự mở khóa Kho E2EE DPAPI chạy trên luồng nền không chặn UI).
-  - **Phát hành tự động & Auto-Update SHA-256:** Đã nghiệm thu chạy thực tế thành công (`v0.1.1` → `v0.3.3`) qua GitHub Releases API (`https://api.github.com/repos/kiemcoiam/zalorust/releases/latest`), cài đặt im lặng bằng Inno Setup 6 (`ZaloBT-Setup-{version}-x86_64.exe`, giữ nguyên `AppId` và `%LocalAppData%\zalorust\ZaloRust\data`).
+  - **Phát hành tự động & Auto-Update SHA-256:** Đã nghiệm thu chạy thực tế thành công (`v0.1.1` → `v0.3.4`) qua GitHub Releases API (`https://api.github.com/repos/kiemcoiam/zalorust/releases/latest`), cài đặt im lặng bằng Inno Setup 6 (`ZaloBT-Setup-{version}-x86_64.exe`, giữ nguyên `AppId` và `%LocalAppData%\zalorust\ZaloRust\data`).
 
 ### Lịch sử các phiên bản đã phát hành & nghiệm thu
 
@@ -38,6 +38,7 @@
 | `v0.3.1` | `d54443c` | **Đồng bộ trạng thái Đã đọc (Seen) 2 chiều giữa Máy tính & iPhone**: gửi `seenv2` (`/api/message/seenv2` & `/api/group/seenv2`) chạy ngầm khi mở/đọc tin trên desktop; bắt sự kiện WebSocket `seen`/`unread` (`cmd 502/504/522/524` + control `601/602/603`) và tự xóa chấm chưa đọc khi nhận tin vừa trả lời từ iPhone. |
 | `v0.3.2` | `86d2115` | **Sửa lỗi trắng danh sách Bạn bè trong `👥 Danh bạ`** bằng virtualized **`ScrollArea::show_rows`** (mượt 60fps trên 1.136 bạn bè); **hiển thị `@tag` (Mention) nổi bật kiểu link** (in đậm, đổi màu, gạch chân khi hover, nhận tên tiếng Việt nhiều từ từ danh bạ, bỏ qua email, bấm vào mở thẳng chat 1-1). |
 | `v0.3.3` | `02032c6` | **Gõ `@` Mention Autocomplete + gửi chuẩn Zalo `mentionInfo` (`/api/group/mention`)**: popup gợi ý `@All` + thành viên nhóm (`memVerList` + người gửi gần đây SQLite), chọn `↑↓` + `Enter`/`Tab` hoặc click, tính đúng `pos`/`len` theo UTF-16 để iPhone nhận thông báo nhắc tên thật; **Gõ `/` Tin nhắn mẫu nhanh (Quick Replies)** + quản lý thêm/sửa/xóa ngay trong Cài đặt (`config.toml`); **Tự động mở khóa Kho E2EE qua Windows DPAPI** (lưu mật khẩu bọc DPAPI an toàn trên máy, tự mở khóa nền lúc khởi động & tự đồng bộ Google Drive 5TB). |
+| `v0.3.4` | `HEAD` | **Thiết kế lại bong bóng chat hiện đại & sửa lỗi giãn rộng tin gửi đi**: đo chính xác bề rộng nội dung bằng `egui::Fonts::layout` giúp bong bóng bên phải co ôm sát gọn gàng theo độ dài chữ; **bo góc gom cụm thông minh** theo cửa sổ 5 phút (`17px` góc ngoài / `5px` mép ghép & góc đuôi); **giờ + `✓` đặt gọn cùng dòng cuối (Inline Timestamp)**; bề mặt viền mảnh bán trong suốt + bóng nhẹ tĩnh (0% CPU idle); **viên cảm xúc nổi ở mép dưới bong bóng** + **rê chuột vào cảm xúc hiện danh sách người đã tương tác** (tương thích ngược 100% dữ liệu cảm xúc cũ trong `messages.db`, bấm vào viên cảm xúc để thả thêm `+1`). |
 
 ---
 
@@ -84,11 +85,11 @@
 ## 5. Prompt mẫu để copy sang chat mới làm tiếp
 
 ```text
-Đọc kỹ D:\app\zalorust\ROADMAP.md và D:\app\zalorust\Cargo.toml để nắm toàn bộ kiến trúc, lịch sử phiên bản và hiện trạng của **ZaloBT — Bảo Thuận** (đã phát hành tới `v0.3.3` trên https://github.com/kiemcoiam/zalorust, 6 crates, 71/71 unit tests pass, 0 warning, `zalo-ffi` sạch, dữ liệu live ~362.800+ tin nhắn / 1.136 bạn bè / 201 nhóm).
+Đọc kỹ D:\app\zalorust\ROADMAP.md và D:\app\zalorust\Cargo.toml để nắm toàn bộ kiến trúc, lịch sử phiên bản và hiện trạng của **ZaloBT — Bảo Thuận** (đã phát hành tới `v0.3.4` trên https://github.com/kiemcoiam/zalorust, 6 crates, 74/74 unit tests pass, 0 warning, `zalo-ffi` sạch, dữ liệu live ~362.800+ tin nhắn / 1.136 bạn bè / 201 nhóm).
 
 Giữ nguyên toàn bộ nguyên tắc kỹ thuật trong ROADMAP.md (ưu tiên siêu nhẹ máy 0% CPU idle, ít RAM, không phình ổ đĩa, an toàn tài khoản, tách lớp sạch cho `zalo-ffi`, không bao giờ xóa `messages.db`, giữ nguyên `default_data_dir` & `AppId`, mọi thay đổi đều 0 warning + 100% test pass + phát hành GitHub Release để Auto-Update).
 
-Phiên mới này mình muốn báo lỗi & tinh chỉnh sau khi dùng thực tế bản `v0.3.3` (`@` Mention Autocomplete + `/api/group/mention`, `/` Quick Replies trong Cài đặt, Tự mở khóa Kho E2EE bằng Windows DPAPI).
+Phiên mới này mình muốn tiếp tục phát triển / tinh chỉnh **ZaloBT — Bảo Thuận** sau bản `v0.3.4` (bong bóng chat hiện đại co gọn + bo góc cụm + inline timestamp + viên cảm xúc nổi rê chuột xem người tương tác).
 
-Hãy xác nhận đã nắm đầy đủ hiện trạng `v0.3.3` rồi chờ mình gửi chi tiết các lỗi gặp phải nhé!
+Hãy xác nhận đã nắm đầy đủ hiện trạng `v0.3.4` rồi chờ mình gửi yêu cầu tiếp theo nhé!
 ```

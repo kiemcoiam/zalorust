@@ -1469,7 +1469,13 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                 if let Some(kind) = zalo_proto::ZALO_REACTIONS.iter().find(|r| r.key == reaction_key) {
                                     match chat::send_reaction(&session, &thread_id, is_group, &msg_id, cli_msg_id.as_deref(), kind).await {
                                         Ok(_) => {
-                                            let _ = store.add_reaction_local(&msg_id, &reaction_key);
+                                            let own_uid = session.own_uid();
+                                            let _ = store.add_reaction_local(
+                                                &msg_id,
+                                                &reaction_key,
+                                                Some(&own_uid),
+                                                Some("Bạn"),
+                                            );
                                             refresh_active_ui(&store, &cache, &thread_id, active_limit, &emit);
                                         }
                                         Err(e) => handle_api_error("Thả cảm xúc thất bại", &e, &mut ws_rx, &mut cursor_rx, &mut file_done_tx, &mut ws_cmd_tx, &emit),
@@ -3052,34 +3058,37 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                             let mut react_changed = false;
                             let mut touched_active = false;
                             for re in react_evs {
-                                let preview_opt = if re.is_self || re.is_remove {
+                                let actor_uid = if re.is_self {
+                                    own_uid.clone()
+                                } else {
+                                    re.sender_id.clone()
+                                };
+                                let actor_name = if re.is_self {
+                                    "Bạn".to_string()
+                                } else if !re.sender_name.is_empty() {
+                                    re.sender_name.clone()
+                                } else if let Some(n) =
+                                    store.lookup_sender_display_name(&re.sender_id)
+                                {
+                                    n
+                                } else if let Some(n) = thread_names.get(&re.sender_id) {
+                                    n.clone()
+                                } else if !re.is_group {
+                                    thread_names
+                                        .get(&re.thread_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| "Đối phương".into())
+                                } else {
+                                    String::new()
+                                };
+                                let preview_opt = if re.is_self || re.is_remove || actor_name.is_empty() {
                                     None
                                 } else {
-                                    let who = if !re.sender_name.is_empty() {
-                                        re.sender_name.clone()
-                                    } else if let Some(n) =
-                                        store.lookup_sender_display_name(&re.sender_id)
-                                    {
-                                        n
-                                    } else if let Some(n) = thread_names.get(&re.sender_id) {
-                                        n.clone()
-                                    } else if !re.is_group {
-                                        thread_names
-                                            .get(&re.thread_id)
-                                            .cloned()
-                                            .unwrap_or_else(|| "Đối phương".into())
-                                    } else {
-                                        String::new()
-                                    };
-                                    if who.is_empty() {
-                                        None
-                                    } else {
-                                        let short_who: String = who.chars().take(18).collect();
-                                        Some(format!(
-                                            "{short_who} đã thả {} vào tin nhắn của bạn",
-                                            re.emoji
-                                        ))
-                                    }
+                                    let short_who: String = actor_name.chars().take(18).collect();
+                                    Some(format!(
+                                        "{short_who} đã thả {} vào tin nhắn của bạn",
+                                        re.emoji
+                                    ))
                                 };
                                 if store
                                     .apply_incoming_reaction(
@@ -3087,6 +3096,8 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                         &re.target_msg_id,
                                         &re.target_cli_msg_id,
                                         &re.reaction_key,
+                                        (!actor_uid.is_empty()).then_some(actor_uid.as_str()),
+                                        (!actor_name.is_empty()).then_some(actor_name.as_str()),
                                         re.is_remove,
                                         preview_opt.as_deref(),
                                         re.ts_ms,

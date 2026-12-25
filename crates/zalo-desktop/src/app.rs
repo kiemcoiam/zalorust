@@ -13,15 +13,17 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, TimeZone, Timelike};
+use egui::epaint::Shadow;
 use egui::{
     Align, Align2, Button, Color32, ColorImage, CornerRadius, CursorIcon, Frame, Id, Key, Layout,
     Margin, OpenUrl, Pos2, Rect, RichText, Sense, Stroke, TextEdit, TextureHandle, TextureOptions,
-    Vec2,
+    UiBuilder, Vec2,
 };
 use zalo_proto::{LinkStatus, MentionSpec, PollInfo, QuoteRef, ZALO_REACTIONS};
 use zalo_store::{
-    decode_rgba, encode_png_from_rgba, fold_vietnamese, CacheStats, MessageRecord, RecentEcardItem,
-    RecentMediaItem, StarredMessageItem, StoreStats, ThreadRecord,
+    decode_rgba, encode_png_from_rgba, fold_vietnamese, parse_reactions_json, CacheStats,
+    MessageRecord, ReactionSummary, RecentEcardItem, RecentMediaItem, StarredMessageItem,
+    StoreStats, ThreadRecord,
 };
 
 use zalo_sync::OAuthProvider;
@@ -3947,9 +3949,9 @@ impl ZaloApp {
                                 }
 
                                 let avail_w = ui.available_width();
-                                let max_bubble_w = (avail_w * 0.68).clamp(220.0, 560.0);
+                                let max_bubble_w = (avail_w * 0.66).clamp(220.0, 540.0);
+                                let feed_rect = ui.max_rect();
                                 let mut prev_day_key: Option<(i32, u32, u32)> = None;
-                                let mut prev_sender: Option<String> = None;
                                 let msgs_snapshot: Vec<MessageRecord> = self
                                     .messages
                                     .iter()
@@ -3960,19 +3962,27 @@ impl ZaloApp {
                                 // Group consecutive burst photos from the same sender (<= 2 min apart)
                                 // into sleek Zalo-style Photo Album grids!
                                 let display_groups = group_messages_with_albums(&msgs_snapshot);
+                                let group_metas: Vec<DisplayGroupMeta<'_>> = display_groups
+                                    .iter()
+                                    .map(|g| display_group_meta(g, &msgs_snapshot))
+                                    .collect();
 
-                                for group in &display_groups {
+                                for (g_idx, group) in display_groups.iter().enumerate() {
+                                    let meta = &group_metas[g_idx];
+                                    let prev_meta = g_idx.checked_sub(1).map(|i| &group_metas[i]);
+                                    let next_meta = group_metas.get(g_idx + 1);
+                                    let same_cluster_as_prev =
+                                        prev_meta.is_some_and(|pm| are_same_bubble_cluster(pm, meta));
+                                    let same_cluster_as_next =
+                                        next_meta.is_some_and(|nm| are_same_bubble_cluster(meta, nm));
+
                                     match group {
                                         ChatDisplayGroup::Album(indices) => {
                                             let first = &msgs_snapshot[indices[0]];
                                             let last = &msgs_snapshot[*indices.last().unwrap_or(&indices[0])];
-                                            if let Some(dt) =
-                                                Local.timestamp_millis_opt(first.ts_ms).single()
-                                            {
-                                                let dk = (dt.year(), dt.month(), dt.day());
+                                            if let Some(dk) = meta.day_key {
                                                 if prev_day_key != Some(dk) {
                                                     prev_day_key = Some(dk);
-                                                    prev_sender = None;
                                                     draw_date_divider(
                                                         ui,
                                                         &format_date_divider(first.ts_ms),
@@ -3980,9 +3990,6 @@ impl ZaloApp {
                                                     );
                                                 }
                                             }
-                                            let same_sender_as_prev = prev_sender.as_deref()
-                                                == Some(first.sender_id.as_str());
-                                            prev_sender = Some(first.sender_id.clone());
 
                                             let time_str = Local
                                                 .timestamp_millis_opt(last.ts_ms)
@@ -4007,34 +4014,40 @@ impl ZaloApp {
                                             );
 
                                             let album_w = album_grid_exact_width(album_msgs.len());
-                                            ui.add_space(if same_sender_as_prev { 2.0 } else { 8.0 });
+                                            let corners = bubble_corner_radius(
+                                                first.is_self,
+                                                same_cluster_as_prev,
+                                                same_cluster_as_next,
+                                            );
+                                            ui.add_space(if same_cluster_as_prev { 3.0 } else { 10.0 });
                                             if first.is_self {
                                                 ui.with_layout(
                                                     Layout::right_to_left(Align::TOP),
                                                     |ui| {
-                                                        Frame::new()
-                                                            .fill(p.bubble_self_bg)
-                                                            .stroke(Stroke::new(
-                                                                1.0_f32,
-                                                                p.bubble_self_border,
-                                                            ))
-                                                            .corner_radius(CornerRadius::same(12))
-                                                            .inner_margin(Margin::same(8))
-                                                            .show(ui, |ui| {
-                                                                ui.set_width(album_w);
-                                                                ui.set_max_width(album_w);
-                                                                ui.with_layout(
-                                                                    Layout::top_down(Align::LEFT),
-                                                                    |ui| {
-                                                                        self.render_photo_album_body(
-                                                                            ui,
-                                                                            &album_msgs,
-                                                                            &footer_ts,
-                                                                            &mut actions,
-                                                                        );
-                                                                    },
-                                                                );
-                                                            });
+                                                        ui.add_space(8.0);
+                                                        modern_bubble_frame(
+                                                            &p,
+                                                            true,
+                                                            false,
+                                                            false,
+                                                            corners,
+                                                            Margin::same(7),
+                                                        )
+                                                        .show(ui, |ui| {
+                                                            ui.set_width(album_w);
+                                                            ui.set_max_width(album_w);
+                                                            ui.with_layout(
+                                                                Layout::top_down(Align::LEFT),
+                                                                |ui| {
+                                                                    self.render_photo_album_body(
+                                                                        ui,
+                                                                        &album_msgs,
+                                                                        &footer_ts,
+                                                                        &mut actions,
+                                                                    );
+                                                                },
+                                                            );
+                                                        });
                                                     },
                                                 );
                                             } else {
@@ -4043,7 +4056,7 @@ impl ZaloApp {
                                                         Vec2::new(32.0, 32.0),
                                                         Sense::hover(),
                                                     );
-                                                    if !same_sender_as_prev {
+                                                    if !same_cluster_as_prev {
                                                         theme::draw_avatar(
                                                             ui,
                                                             ava_box.center(),
@@ -4057,7 +4070,7 @@ impl ZaloApp {
                                                     }
                                                     ui.add_space(4.0);
                                                     ui.vertical(|ui| {
-                                                        if is_group && !same_sender_as_prev {
+                                                        if is_group && !same_cluster_as_prev {
                                                             ui.label(
                                                                 RichText::new(&first.sender_name)
                                                                     .small()
@@ -4068,42 +4081,38 @@ impl ZaloApp {
                                                             );
                                                             ui.add_space(2.0);
                                                         }
-                                                        Frame::new()
-                                                            .fill(p.bubble_other_bg)
-                                                            .stroke(Stroke::new(
-                                                                1.0_f32,
-                                                                p.bubble_other_border,
-                                                            ))
-                                                            .corner_radius(CornerRadius::same(12))
-                                                            .inner_margin(Margin::same(8))
-                                                            .show(ui, |ui| {
-                                                                ui.set_width(album_w);
-                                                                ui.set_max_width(album_w);
-                                                                ui.with_layout(
-                                                                    Layout::top_down(Align::LEFT),
-                                                                    |ui| {
-                                                                        self.render_photo_album_body(
-                                                                            ui,
-                                                                            &album_msgs,
-                                                                            &footer_ts,
-                                                                            &mut actions,
-                                                                        );
-                                                                    },
-                                                                );
-                                                            });
+                                                        modern_bubble_frame(
+                                                            &p,
+                                                            false,
+                                                            false,
+                                                            false,
+                                                            corners,
+                                                            Margin::same(7),
+                                                        )
+                                                        .show(ui, |ui| {
+                                                            ui.set_width(album_w);
+                                                            ui.set_max_width(album_w);
+                                                            ui.with_layout(
+                                                                Layout::top_down(Align::LEFT),
+                                                                |ui| {
+                                                                    self.render_photo_album_body(
+                                                                        ui,
+                                                                        &album_msgs,
+                                                                        &footer_ts,
+                                                                        &mut actions,
+                                                                    );
+                                                                },
+                                                            );
+                                                        });
                                                     });
                                                 });
                                             }
                                         }
                                         ChatDisplayGroup::Single(idx) => {
                                             let msg = &msgs_snapshot[*idx];
-                                            if let Some(dt) =
-                                                Local.timestamp_millis_opt(msg.ts_ms).single()
-                                            {
-                                                let dk = (dt.year(), dt.month(), dt.day());
+                                            if let Some(dk) = meta.day_key {
                                                 if prev_day_key != Some(dk) {
                                                     prev_day_key = Some(dk);
-                                                    prev_sender = None;
                                                     draw_date_divider(
                                                         ui,
                                                         &format_date_divider(msg.ts_ms),
@@ -4111,10 +4120,6 @@ impl ZaloApp {
                                                     );
                                                 }
                                             }
-
-                                            let same_sender_as_prev = prev_sender.as_deref()
-                                                == Some(msg.sender_id.as_str());
-                                            prev_sender = Some(msg.sender_id.clone());
 
                                             let time_str = Local
                                                 .timestamp_millis_opt(msg.ts_ms)
@@ -4132,56 +4137,91 @@ impl ZaloApp {
                                             } else {
                                                 ""
                                             };
+                                            let star_prefix =
+                                                if self.starred_ids.contains(&msg.msg_id) {
+                                                    "⭐ "
+                                                } else {
+                                                    ""
+                                                };
+                                            let full_ts =
+                                                format!("{star_prefix}{time_str}{send_badge}");
 
                                             let is_search_hit = self.in_chat_search_open
                                                 && self.scroll_to_msg_id.as_deref()
                                                     == Some(msg.msg_id.as_str());
                                             let gap_y = if self.config.desktop.compact_mode {
-                                                if same_sender_as_prev { 1.0 } else { 4.0 }
-                                            } else if same_sender_as_prev {
-                                                2.0
+                                                if same_cluster_as_prev { 2.0 } else { 6.0 }
+                                            } else if same_cluster_as_prev {
+                                                3.0
                                             } else {
-                                                8.0
+                                                10.0
                                             };
                                             ui.add_space(gap_y);
 
                                             let pointer_pos = ui.input(|i| i.pointer.hover_pos());
                                             let is_row_hovered = self.hovered_msg_id.as_deref()
                                                 == Some(msg.msg_id.as_str());
+                                            let corners = bubble_corner_radius(
+                                                msg.is_self,
+                                                same_cluster_as_prev,
+                                                same_cluster_as_next,
+                                            );
+                                            let reactions: Vec<ReactionSummary> = msg
+                                                .reactions_json
+                                                .as_deref()
+                                                .map(parse_reactions_json)
+                                                .unwrap_or_default();
+
+                                            let layout_plan = self.measure_bubble_layout(
+                                                ui,
+                                                msg,
+                                                is_photo,
+                                                is_file,
+                                                &full_ts,
+                                                max_bubble_w,
+                                            );
+                                            let bubble_margin = if is_photo
+                                                && msg.content.trim().is_empty()
+                                            {
+                                                Margin::same(6)
+                                            } else {
+                                                Margin::symmetric(13, 8)
+                                            };
 
                                             if msg.is_self {
+                                                let mut bubble_rect = Rect::NOTHING;
                                                 let row_resp = ui.with_layout(
                                                     Layout::right_to_left(Align::TOP),
                                                     |ui| {
-                                                        let b_resp = Frame::new()
-                                                            .fill(p.bubble_self_bg)
-                                                            .stroke(Stroke::new(
-                                                                if is_search_hit { 2.0_f32 } else { 1.0_f32 },
-                                                                if is_search_hit {
-                                                                    p.warn_amber
-                                                                } else {
-                                                                    p.bubble_self_border
+                                                        ui.add_space(8.0);
+                                                        let b_resp = modern_bubble_frame(
+                                                            &p,
+                                                            true,
+                                                            is_row_hovered,
+                                                            is_search_hit,
+                                                            corners,
+                                                            bubble_margin,
+                                                        )
+                                                        .show(ui, |ui| {
+                                                            ui.set_width(layout_plan.inner_w);
+                                                            ui.set_max_width(layout_plan.inner_w);
+                                                            ui.with_layout(
+                                                                Layout::top_down(Align::LEFT),
+                                                                |ui| {
+                                                                    self.render_bubble_body(
+                                                                        ui,
+                                                                        msg,
+                                                                        is_photo,
+                                                                        is_file,
+                                                                        &full_ts,
+                                                                        p.bubble_self_text,
+                                                                        layout_plan,
+                                                                        &mut actions,
+                                                                    );
                                                                 },
-                                                            ))
-                                                            .corner_radius(CornerRadius::same(12))
-                                                            .inner_margin(Margin::symmetric(12, 8))
-                                                            .show(ui, |ui| {
-                                                                ui.set_max_width(max_bubble_w);
-                                                                ui.with_layout(
-                                                                    Layout::top_down(Align::LEFT),
-                                                                    |ui| {
-                                                                        self.render_bubble_body(
-                                                                            ui,
-                                                                            msg,
-                                                                            is_photo,
-                                                                            is_file,
-                                                                            &format!("{time_str}{send_badge}"),
-                                                                            p.bubble_self_text,
-                                                                            &mut actions,
-                                                                        );
-                                                                    },
-                                                                );
-                                                            });
+                                                            );
+                                                        });
+                                                        bubble_rect = b_resp.response.rect;
                                                         if is_search_hit {
                                                             b_resp.response.scroll_to_me(Some(Align::Center));
                                                         }
@@ -4192,7 +4232,7 @@ impl ZaloApp {
                                                                 None
                                                             }
                                                         }) {
-                                                            if b_resp.response.rect.contains(ptr) {
+                                                            if bubble_rect.contains(ptr) {
                                                                 actions.open_menu =
                                                                     Some((msg.clone(), ptr));
                                                             }
@@ -4207,24 +4247,42 @@ impl ZaloApp {
                                                             None
                                                         };
                                                         match strip_rect {
-                                                            Some(sr) => b_resp.response.rect.union(sr).expand(4.0),
-                                                            None => b_resp.response.rect.expand2(Vec2::new(8.0, 2.0)),
+                                                            Some(sr) => bubble_rect.union(sr).expand(4.0),
+                                                            None => bubble_rect.expand2(Vec2::new(8.0, 2.0)),
                                                         }
                                                     },
                                                 );
-                                                if pointer_pos.is_some_and(|pt| row_resp.inner.contains(pt)) {
+                                                let mut hit_rect = row_resp.inner;
+                                                if !reactions.is_empty() {
+                                                    if let Some(pr) = self
+                                                        .render_floating_reaction_pills(
+                                                            ui,
+                                                            msg,
+                                                            &reactions,
+                                                            bubble_rect,
+                                                            feed_rect,
+                                                            max_bubble_w,
+                                                            &mut actions,
+                                                        )
+                                                    {
+                                                        hit_rect = hit_rect.union(pr).expand(3.0);
+                                                    }
+                                                    ui.add_space(15.0);
+                                                }
+                                                if pointer_pos.is_some_and(|pt| hit_rect.contains(pt)) {
                                                     self.hovered_msg_id = Some(msg.msg_id.clone());
                                                 } else if is_row_hovered {
                                                     self.hovered_msg_id = None;
                                                 }
                                             } else {
                                                 let mut hit_rect = Rect::NOTHING;
+                                                let mut bubble_rect = Rect::NOTHING;
                                                 ui.horizontal_top(|ui| {
                                                     let (ava_box, _) = ui.allocate_exact_size(
                                                         Vec2::new(32.0, 32.0),
                                                         Sense::hover(),
                                                     );
-                                                    if !same_sender_as_prev {
+                                                    if !same_cluster_as_prev {
                                                         if ui.is_rect_visible(ava_box)
                                                             && self.avatars.peek(&msg.sender_id).is_none()
                                                         {
@@ -4250,7 +4308,7 @@ impl ZaloApp {
                                                     }
                                                     ui.add_space(4.0);
                                                     ui.vertical(|ui| {
-                                                        if is_group && !same_sender_as_prev {
+                                                        if is_group && !same_cluster_as_prev {
                                                             ui.label(
                                                                 RichText::new(&msg.sender_name)
                                                                     .small()
@@ -4262,35 +4320,34 @@ impl ZaloApp {
                                                             ui.add_space(2.0);
                                                         }
                                                         ui.horizontal_top(|ui| {
-                                                            let b_resp = Frame::new()
-                                                                .fill(p.bubble_other_bg)
-                                                                .stroke(Stroke::new(
-                                                                    if is_search_hit { 2.0_f32 } else { 1.0_f32 },
-                                                                    if is_search_hit {
-                                                                        p.warn_amber
-                                                                    } else {
-                                                                        p.bubble_other_border
+                                                            let b_resp = modern_bubble_frame(
+                                                                &p,
+                                                                false,
+                                                                is_row_hovered,
+                                                                is_search_hit,
+                                                                corners,
+                                                                bubble_margin,
+                                                            )
+                                                            .show(ui, |ui| {
+                                                                ui.set_width(layout_plan.inner_w);
+                                                                ui.set_max_width(layout_plan.inner_w);
+                                                                ui.with_layout(
+                                                                    Layout::top_down(Align::LEFT),
+                                                                    |ui| {
+                                                                        self.render_bubble_body(
+                                                                            ui,
+                                                                            msg,
+                                                                            is_photo,
+                                                                            is_file,
+                                                                            &full_ts,
+                                                                            p.bubble_other_text,
+                                                                            layout_plan,
+                                                                            &mut actions,
+                                                                        );
                                                                     },
-                                                                ))
-                                                                .corner_radius(CornerRadius::same(12))
-                                                                .inner_margin(Margin::symmetric(12, 8))
-                                                                .show(ui, |ui| {
-                                                                    ui.set_max_width(max_bubble_w);
-                                                                    ui.with_layout(
-                                                                        Layout::top_down(Align::LEFT),
-                                                                        |ui| {
-                                                                            self.render_bubble_body(
-                                                                                ui,
-                                                                                msg,
-                                                                                is_photo,
-                                                                                is_file,
-                                                                                &time_str,
-                                                                                p.bubble_other_text,
-                                                                                &mut actions,
-                                                                            );
-                                                                        },
-                                                                    );
-                                                                });
+                                                                );
+                                                            });
+                                                            bubble_rect = b_resp.response.rect;
                                                             if is_search_hit {
                                                                 b_resp.response.scroll_to_me(Some(Align::Center));
                                                             }
@@ -4301,7 +4358,7 @@ impl ZaloApp {
                                                                     None
                                                                 }
                                                             }) {
-                                                                if b_resp.response.rect.contains(ptr) {
+                                                                if bubble_rect.contains(ptr) {
                                                                     actions.open_menu =
                                                                         Some((msg.clone(), ptr));
                                                                 }
@@ -4316,12 +4373,28 @@ impl ZaloApp {
                                                                 None
                                                             };
                                                             hit_rect = match strip_rect {
-                                                                Some(sr) => b_resp.response.rect.union(sr).expand(4.0),
-                                                                None => b_resp.response.rect.expand2(Vec2::new(8.0, 2.0)),
+                                                                Some(sr) => bubble_rect.union(sr).expand(4.0),
+                                                                None => bubble_rect.expand2(Vec2::new(8.0, 2.0)),
                                                             };
                                                         });
                                                     });
                                                 });
+                                                if !reactions.is_empty() {
+                                                    if let Some(pr) = self
+                                                        .render_floating_reaction_pills(
+                                                            ui,
+                                                            msg,
+                                                            &reactions,
+                                                            bubble_rect,
+                                                            feed_rect,
+                                                            max_bubble_w,
+                                                            &mut actions,
+                                                        )
+                                                    {
+                                                        hit_rect = hit_rect.union(pr).expand(3.0);
+                                                    }
+                                                    ui.add_space(15.0);
+                                                }
                                                 if pointer_pos.is_some_and(|pt| hit_rect.contains(pt)) {
                                                     self.hovered_msg_id = Some(msg.msg_id.clone());
                                                 } else if is_row_hovered {
@@ -4340,40 +4413,59 @@ impl ZaloApp {
                                     } else {
                                         "⏳ Đang gửi…"
                                     };
+                                    let pending_w = measure_plain_bubble_width(
+                                        ui,
+                                        &po.content,
+                                        status_txt,
+                                        max_bubble_w,
+                                    )
+                                    .inner_w;
+                                    let pending_corners = bubble_corner_radius(true, false, false);
                                     ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                                        Frame::new()
-                                            .fill(p.bubble_self_bg.gamma_multiply(0.85))
-                                            .stroke(Stroke::new(
-                                                1.0_f32,
-                                                if po.failed {
-                                                    p.badge_red
-                                                } else {
-                                                    p.bubble_self_border
-                                                },
-                                            ))
-                                            .corner_radius(CornerRadius::same(12))
-                                            .inner_margin(Margin::symmetric(12, 8))
-                                            .show(ui, |ui| {
-                                                ui.set_max_width(max_bubble_w);
-                                                ui.with_layout(
-                                                    Layout::top_down(Align::LEFT),
-                                                    |ui| {
-                                                        ui.label(
+                                        ui.add_space(8.0);
+                                        let mut frame = modern_bubble_frame(
+                                            &p,
+                                            true,
+                                            false,
+                                            false,
+                                            pending_corners,
+                                            Margin::symmetric(13, 8),
+                                        );
+                                        frame.fill = p.bubble_self_bg.gamma_multiply(0.86);
+                                        if po.failed {
+                                            frame.stroke = Stroke::new(1.5_f32, p.badge_red);
+                                        }
+                                        frame.show(ui, |ui| {
+                                            ui.set_width(pending_w);
+                                            ui.set_max_width(pending_w);
+                                            ui.with_layout(
+                                                Layout::top_down(Align::LEFT),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
                                                             RichText::new(&po.content)
                                                                 .color(p.bubble_self_text),
-                                                        );
-                                                        ui.label(
-                                                            RichText::new(status_txt)
-                                                                .size(10.5)
-                                                                .color(if po.failed {
-                                                                    p.badge_red
-                                                                } else {
-                                                                    p.text_muted
-                                                                }),
-                                                        );
-                                                    },
-                                                );
-                                            });
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    ui.add_space(2.0);
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            ui.label(
+                                                                RichText::new(status_txt)
+                                                                    .size(10.5)
+                                                                    .color(if po.failed {
+                                                                        p.badge_red
+                                                                    } else {
+                                                                        p.text_muted
+                                                                    }),
+                                                            );
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        });
                                     });
                                 }
                             });
@@ -4844,9 +4936,15 @@ impl ZaloApp {
         is_file: bool,
         time_str: &str,
         text_color: Color32,
+        layout_plan: BubbleLayoutPlan,
         actions: &mut BubbleActions,
     ) {
         let p = self.palette;
+        let ts_color = if msg.is_self && p.dark {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 165)
+        } else {
+            p.text_muted
+        };
         let is_video = msg.msg_type == "chat.video.msg" || msg.msg_type.contains("video");
         let is_sticker = msg.msg_type == "chat.sticker";
         let is_poll = msg.msg_type == "group.poll"
@@ -4857,6 +4955,8 @@ impl ZaloApp {
         let is_ecard = msg.msg_type.starts_with("chat.ecard")
             || msg.msg_type == "chat.birthday"
             || msg.msg_type == "chat.reminder";
+
+        let mut drew_inline_ts = false;
 
         if is_poll {
             self.render_poll_card(ui, msg, text_color, actions);
@@ -4888,7 +4988,11 @@ impl ZaloApp {
                 if let Some(tex) = self.textures.get(th) {
                     let disp = fit_size(tex.size_vec2(), Vec2::new(280.0, 260.0));
                     let click_resp = ui
-                        .add(egui::ImageButton::new((tex.id(), disp)).frame(false))
+                        .add(
+                            egui::Image::new((tex.id(), disp))
+                                .corner_radius(CornerRadius::same(10))
+                                .sense(Sense::click()),
+                        )
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text("Bấm để phóng to / xem ảnh gốc");
                     if click_resp.clicked() {
@@ -5063,11 +5167,28 @@ impl ZaloApp {
                     });
                 });
             });
+        } else if layout_plan.inline_ts {
+            let formatted = theme::format_zalo_emoticons(&msg.content);
+            let inner_right = ui.max_rect().max.x;
+            let text_resp = ui.add(
+                egui::Label::new(RichText::new(&formatted).color(text_color))
+                    .wrap()
+                    .selectable(true),
+            );
+            ui.painter().text(
+                Pos2::new(inner_right, text_resp.rect.max.y - 1.0),
+                Align2::RIGHT_BOTTOM,
+                time_str,
+                egui::FontId::proportional(10.5),
+                ts_color,
+            );
+            drew_inline_ts = true;
         } else {
             self.render_bubble_text_with_quote(ui, &msg.content, msg.is_self, text_color);
         }
 
         if msg.is_recalled {
+            ui.add_space(2.0);
             ui.label(
                 RichText::new("[Đã thu hồi — Anti-Recall lưu bản gốc]")
                     .italics()
@@ -5076,70 +5197,419 @@ impl ZaloApp {
             );
         }
 
-        // Colorful reaction pills with full-color Twemoji PNGs
-        if let Some(ref rjson) = msg.reactions_json {
-            if let Ok(map) = serde_json::from_str::<HashMap<String, i64>>(rjson) {
-                if !map.is_empty() {
-                    ui.add_space(3.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let mut keys: Vec<String> = map.keys().cloned().collect();
-                        keys.sort();
-                        for k in keys {
-                            let count = map[&k];
-                            if count <= 0 {
-                                continue;
-                            }
-                            let (glyph, col) = theme::reaction_style(&k);
-                            let cp = emoji::reaction_to_codepoint(&k);
-                            self.ensure_emoji_requested(cp);
-                            Frame::new()
-                                .fill(col.gamma_multiply(0.18))
-                                .stroke(Stroke::new(1.0_f32, col.gamma_multiply(0.55)))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(Margin::symmetric(6, 2))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 3.0;
-                                        if let Some(tex) = self.emoji_textures.get(cp) {
-                                            ui.image((tex.id(), Vec2::splat(14.0)));
-                                            ui.label(
-                                                RichText::new(format!("{count}"))
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(col),
-                                            );
-                                        } else {
-                                            ui.label(
-                                                RichText::new(format!("{glyph} {count}"))
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(col),
-                                            );
-                                        }
-                                    });
-                                });
-                        }
-                    });
-                }
-            }
+        if !drew_inline_ts {
+            ui.add_space(2.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(time_str).size(10.5).color(ts_color));
+            });
+        }
+    }
+
+    /// Measure the exact snug inner width (and inline-timestamp eligibility) for a bubble so
+    /// outgoing right-aligned bubbles never balloon to `max_bubble_w` on short messages!
+    fn measure_bubble_layout(
+        &self,
+        ui: &egui::Ui,
+        msg: &MessageRecord,
+        is_photo: bool,
+        is_file: bool,
+        ts_text: &str,
+        max_bubble_w: f32,
+    ) -> BubbleLayoutPlan {
+        let is_video = msg.msg_type == "chat.video.msg" || msg.msg_type.contains("video");
+        let is_sticker = msg.msg_type == "chat.sticker";
+        let is_poll = msg.msg_type == "group.poll"
+            || msg
+                .media_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("poll://"));
+        let is_ecard = msg.msg_type.starts_with("chat.ecard")
+            || msg.msg_type == "chat.birthday"
+            || msg.msg_type == "chat.reminder";
+
+        let ts_w = ui.fonts(|f| {
+            f.layout_no_wrap(
+                ts_text.to_string(),
+                egui::FontId::proportional(10.5),
+                Color32::WHITE,
+            )
+            .size()
+            .x
+        });
+        let recall_min = if msg.is_recalled { 235.0_f32 } else { 0.0_f32 };
+
+        if is_poll {
+            return BubbleLayoutPlan {
+                inner_w: 310.0_f32.max(recall_min).min(max_bubble_w),
+                inline_ts: false,
+            };
+        }
+        if is_ecard {
+            return BubbleLayoutPlan {
+                inner_w: 276.0_f32.max(recall_min).min(max_bubble_w),
+                inline_ts: false,
+            };
+        }
+        if is_sticker {
+            let w = msg
+                .thumb_hash
+                .as_deref()
+                .and_then(|th| self.textures.peek(th))
+                .map(|tex| fit_size(tex.size_vec2(), Vec2::new(132.0, 132.0)).x)
+                .unwrap_or(104.0);
+            return BubbleLayoutPlan {
+                inner_w: w.max(ts_w + 10.0).max(recall_min).min(max_bubble_w),
+                inline_ts: false,
+            };
+        }
+        if is_photo {
+            let img_w = msg
+                .thumb_hash
+                .as_deref()
+                .and_then(|th| self.textures.peek(th))
+                .map(|tex| fit_size(tex.size_vec2(), Vec2::new(280.0, 260.0)).x)
+                .unwrap_or(210.0);
+            let trimmed = msg.content.trim();
+            let cap_w = if !trimmed.is_empty()
+                && trimmed != "[Hình ảnh]"
+                && trimmed != "[Ảnh GIF]"
+            {
+                measure_rich_or_plain_width(ui, trimmed, max_bubble_w)
+            } else {
+                0.0
+            };
+            return BubbleLayoutPlan {
+                inner_w: img_w
+                    .max(cap_w)
+                    .max(ts_w + 16.0)
+                    .max(recall_min)
+                    .min(max_bubble_w),
+                inline_ts: false,
+            };
+        }
+        if is_video {
+            let vw = msg
+                .thumb_hash
+                .as_deref()
+                .and_then(|th| self.textures.peek(th))
+                .map(|tex| fit_size(tex.size_vec2(), Vec2::new(260.0, 190.0)).x)
+                .unwrap_or(240.0);
+            return BubbleLayoutPlan {
+                inner_w: vw.max(240.0).max(recall_min).min(max_bubble_w),
+                inline_ts: false,
+            };
+        }
+        if is_file {
+            let fname = msg
+                .media_filename
+                .as_deref()
+                .unwrap_or(msg.content.as_str());
+            let body_font = egui::TextStyle::Body.resolve(ui.style());
+            let fname_w = ui.fonts(|f| {
+                f.layout_no_wrap(truncate_chars(fname, 36), body_font, Color32::WHITE)
+                    .size()
+                    .x
+            });
+            let w = (42.0 + 10.0 + fname_w.max(158.0) + 8.0)
+                .max(216.0)
+                .max(recall_min)
+                .min(max_bubble_w);
+            return BubbleLayoutPlan {
+                inner_w: w,
+                inline_ts: false,
+            };
         }
 
-        ui.add_space(2.0);
-        let ts_color = if msg.is_self && p.dark {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 185)
+        let formatted = theme::format_zalo_emoticons(&msg.content);
+        if let Some((q_sender, q_text, body)) = split_quote_header(&formatted) {
+            let q_font = egui::FontId::proportional(12.0);
+            let q_w = ui.fonts(|f| {
+                let sw = f
+                    .layout_no_wrap(q_sender.to_string(), q_font.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                let tw = f
+                    .layout_no_wrap(truncate_chars(q_text, 120), q_font, Color32::WHITE)
+                    .size()
+                    .x;
+                sw.max(tw) + 26.0
+            });
+            let body_w = measure_rich_or_plain_width(ui, body, max_bubble_w);
+            return BubbleLayoutPlan {
+                inner_w: q_w
+                    .max(body_w)
+                    .max(ts_w + 10.0)
+                    .max(recall_min)
+                    .clamp(120.0, max_bubble_w),
+                inline_ts: false,
+            };
+        }
+
+        if is_pure_plain_text(&formatted) {
+            let mut plan = measure_plain_bubble_width(ui, &formatted, ts_text, max_bubble_w);
+            if msg.is_recalled {
+                plan.inline_ts = false;
+                plan.inner_w = plan.inner_w.max(recall_min).min(max_bubble_w);
+            }
+            return plan;
+        }
+
+        let rich_w = measure_rich_or_plain_width(ui, &formatted, max_bubble_w);
+        BubbleLayoutPlan {
+            inner_w: rich_w
+                .max(ts_w + 10.0)
+                .max(recall_min)
+                .clamp(56.0, max_bubble_w),
+            inline_ts: false,
+        }
+    }
+
+    /// Resolve the best human-readable name for a user who reacted to a message.
+    fn resolve_reaction_actor_name(&self, uid: &str, stored_name: &str) -> String {
+        let clean_uid = uid.trim();
+        let clean_name = stored_name.trim();
+        if clean_uid == "self"
+            || (!self.uid.is_empty() && clean_uid == self.uid)
+            || clean_name == "Bạn"
+        {
+            return "Bạn".to_string();
+        }
+        if !clean_uid.is_empty() {
+            if let Some(c) = self
+                .contacts
+                .iter()
+                .find(|t| !t.is_group && t.id == clean_uid && !t.name.trim().is_empty())
+            {
+                return c.name.clone();
+            }
+            if let Some(t) = self
+                .threads
+                .iter()
+                .find(|t| !t.is_group && t.id == clean_uid && !t.name.trim().is_empty())
+            {
+                return t.name.clone();
+            }
+        }
+        if !clean_name.is_empty() {
+            return clean_name.to_string();
+        }
+        if !clean_uid.is_empty() {
+            return format!("Người dùng #{clean_uid}");
+        }
+        "Ai đó".to_string()
+    }
+
+    /// Render sleek elevated reaction pills overlapping the bottom edge of a message bubble,
+    /// with a rich hover tooltip listing everyone who reacted (and click-to-react `+1`).
+    #[allow(clippy::too_many_arguments)]
+    fn render_floating_reaction_pills(
+        &mut self,
+        ui: &mut egui::Ui,
+        msg: &MessageRecord,
+        reactions: &[ReactionSummary],
+        bubble_rect: Rect,
+        feed_rect: Rect,
+        max_bubble_w: f32,
+        actions: &mut BubbleActions,
+    ) -> Option<Rect> {
+        if reactions.is_empty() || bubble_rect == Rect::NOTHING {
+            return None;
+        }
+        let p = self.palette;
+        let strip_h = 23.0;
+        let strip_top = bubble_rect.max.y - 8.0;
+        let strip_rect = if msg.is_self {
+            let max_x = (bubble_rect.max.x - 8.0).min(feed_rect.max.x - 8.0);
+            let min_x = (max_x - max_bubble_w).max(feed_rect.min.x + 36.0);
+            Rect::from_min_max(Pos2::new(min_x, strip_top), Pos2::new(max_x, strip_top + strip_h))
         } else {
-            p.text_muted
+            let min_x = (bubble_rect.min.x + 10.0).max(feed_rect.min.x + 36.0);
+            let max_x = (min_x + max_bubble_w).min(feed_rect.max.x - 12.0);
+            Rect::from_min_max(Pos2::new(min_x, strip_top), Pos2::new(max_x, strip_top + strip_h))
         };
-        let star_prefix = if self.starred_ids.contains(&msg.msg_id) {
-            "⭐ "
+
+        let mut req_cps: Vec<String> = Vec::new();
+        let mut union_rect = Rect::NOTHING;
+
+        let pill_layout = if msg.is_self {
+            Layout::right_to_left(Align::Center)
         } else {
-            ""
+            Layout::left_to_right(Align::Center)
         };
-        ui.label(
-            RichText::new(format!("{star_prefix}{time_str}"))
-                .size(10.5)
-                .color(ts_color),
+
+        let pill_fill = if p.dark {
+            Color32::from_rgb(
+                p.surface_bg.r().saturating_add(8),
+                p.surface_bg.g().saturating_add(10),
+                p.surface_bg.b().saturating_add(12),
+            )
+        } else {
+            p.surface_bg
+        };
+
+        ui.scope_builder(
+            UiBuilder::new().max_rect(strip_rect).layout(pill_layout),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for summary in reactions {
+                    let (glyph, col) = theme::reaction_style(&summary.key);
+                    let label_vi = theme::reaction_label(&summary.key);
+                    let cp = emoji::reaction_to_codepoint(&summary.key);
+                    if !self.emoji_textures.contains_key(cp) {
+                        req_cps.push(cp.to_string());
+                    }
+
+                    let pill_resp = Frame::new()
+                        .fill(pill_fill)
+                        .stroke(Stroke::new(1.5_f32, p.chat_bg))
+                        .corner_radius(CornerRadius::same(11))
+                        .inner_margin(Margin::symmetric(7, 2))
+                        .shadow(Shadow {
+                            offset: [0, 1],
+                            blur: 4,
+                            spread: 0,
+                            color: Color32::from_black_alpha(if p.dark { 70 } else { 26 }),
+                        })
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                if let Some(tex) = self.emoji_textures.get(cp) {
+                                    ui.image((tex.id(), Vec2::splat(13.5)));
+                                    ui.label(
+                                        RichText::new(format!("{}", summary.count))
+                                            .size(11.0)
+                                            .strong()
+                                            .color(col),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(format!("{glyph} {}", summary.count))
+                                            .size(11.0)
+                                            .strong()
+                                            .color(col),
+                                    );
+                                }
+                            });
+                        })
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+
+                    if pill_resp.hovered() {
+                        ui.painter().rect_stroke(
+                            pill_resp.rect,
+                            CornerRadius::same(11),
+                            Stroke::new(1.0_f32, col.gamma_multiply(0.75)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+
+                    // Rich hover tooltip showing WHO reacted!
+                    let resolved_users: Vec<(String, String, i64)> = summary
+                        .users
+                        .iter()
+                        .map(|u| {
+                            let display = self.resolve_reaction_actor_name(&u.uid, &u.name);
+                            let color_seed = if u.uid.is_empty() {
+                                display.clone()
+                            } else {
+                                u.uid.clone()
+                            };
+                            (color_seed, display, u.count)
+                        })
+                        .collect();
+                    let recorded_sum: i64 = summary.users.iter().map(|u| u.count).sum();
+                    let legacy_rem = (summary.count - recorded_sum).max(0);
+                    let tex_id_opt = self.emoji_textures.get(cp).map(|t| t.id());
+                    let total_count = summary.count;
+
+                    pill_resp.clone().on_hover_ui(|ui| {
+                        ui.set_min_width(140.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            if let Some(tid) = tex_id_opt {
+                                ui.image((tid, Vec2::splat(15.0)));
+                            } else {
+                                ui.label(RichText::new(glyph).size(13.0).color(col));
+                            }
+                            ui.label(
+                                RichText::new(label_vi)
+                                    .size(12.5)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(format!("({total_count})"))
+                                    .size(11.5)
+                                    .color(p.text_muted),
+                            );
+                        });
+                        ui.separator();
+                        if resolved_users.is_empty() {
+                            ui.label(
+                                RichText::new("Chưa có tên người thả (dữ liệu từ bản cũ)")
+                                    .size(11.5)
+                                    .italics()
+                                    .color(p.text_muted),
+                            );
+                        } else {
+                            for (seed, name, cnt) in &resolved_users {
+                                ui.horizontal(|ui| {
+                                    let (dot_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                                    ui.painter().circle_filled(
+                                        dot_r.center(),
+                                        4.0,
+                                        theme::avatar_color_for(seed),
+                                    );
+                                    ui.label(
+                                        RichText::new(name)
+                                            .size(12.0)
+                                            .color(p.text_primary),
+                                    );
+                                    if *cnt > 1 {
+                                        ui.label(
+                                            RichText::new(format!("×{cnt}"))
+                                                .size(11.0)
+                                                .strong()
+                                                .color(col),
+                                        );
+                                    }
+                                });
+                            }
+                            if legacy_rem > 0 {
+                                ui.label(
+                                    RichText::new(format!("+ {legacy_rem} lượt trước đó"))
+                                        .size(11.0)
+                                        .italics()
+                                        .color(p.text_muted),
+                                );
+                            }
+                        }
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("Bấm để thả thêm")
+                                .size(10.5)
+                                .color(p.text_muted),
+                        );
+                    });
+
+                    if pill_resp.clicked() {
+                        actions.send_reaction = Some((msg.clone(), summary.key.clone()));
+                    }
+                    union_rect = if union_rect == Rect::NOTHING {
+                        pill_resp.rect
+                    } else {
+                        union_rect.union(pill_resp.rect)
+                    };
+                }
+            },
         );
+
+        for cp in req_cps {
+            self.ensure_emoji_requested(&cp);
+        }
+        (union_rect != Rect::NOTHING).then_some(union_rect)
     }
 
     fn render_bubble_action_strip(
@@ -11469,9 +11939,286 @@ fn build_outgoing_mentions(
     specs
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BubbleLayoutPlan {
+    inner_w: f32,
+    inline_ts: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DisplayGroupMeta<'a> {
+    sender_id: &'a str,
+    is_self: bool,
+    first_ts_ms: i64,
+    last_ts_ms: i64,
+    day_key: Option<(i32, u32, u32)>,
+}
+
+fn display_group_meta<'a>(
+    group: &ChatDisplayGroup,
+    msgs: &'a [MessageRecord],
+) -> DisplayGroupMeta<'a> {
+    let (first, last) = match group {
+        ChatDisplayGroup::Album(indices) => (
+            &msgs[indices[0]],
+            &msgs[*indices.last().unwrap_or(&indices[0])],
+        ),
+        ChatDisplayGroup::Single(idx) => (&msgs[*idx], &msgs[*idx]),
+    };
+    let day_key = Local
+        .timestamp_millis_opt(first.ts_ms)
+        .single()
+        .map(|dt| (dt.year(), dt.month(), dt.day()));
+    DisplayGroupMeta {
+        sender_id: first.sender_id.as_str(),
+        is_self: first.is_self,
+        first_ts_ms: first.ts_ms,
+        last_ts_ms: last.ts_ms,
+        day_key,
+    }
+}
+
+/// Two consecutive messages belong to the same visual bubble cluster when they share the same
+/// sender, calendar day, and are sent within 5 minutes of each other.
+fn are_same_bubble_cluster(prev: &DisplayGroupMeta<'_>, cur: &DisplayGroupMeta<'_>) -> bool {
+    const CLUSTER_WINDOW_MS: i64 = 300_000;
+    prev.is_self == cur.is_self
+        && prev.sender_id == cur.sender_id
+        && prev.day_key == cur.day_key
+        && (cur.first_ts_ms - prev.last_ts_ms).abs() <= CLUSTER_WINDOW_MS
+}
+
+/// Smart Telegram / iMessage / modern Zalo PC per-corner bubble rounding:
+/// large smooth outer corners (`17px`), tight joined seams (`5px`) inside a cluster,
+/// and a subtle directional corner (`5px`) at the bottom-outer tail of each cluster.
+fn bubble_corner_radius(is_self: bool, same_prev: bool, same_next: bool) -> CornerRadius {
+    const R_OUTER: u8 = 17;
+    const R_JOIN: u8 = 5;
+    const R_TAIL: u8 = 5;
+    if is_self {
+        CornerRadius {
+            nw: R_OUTER,
+            sw: R_OUTER,
+            ne: if same_prev { R_JOIN } else { R_OUTER },
+            se: if same_next { R_JOIN } else { R_TAIL },
+        }
+    } else {
+        CornerRadius {
+            ne: R_OUTER,
+            se: R_OUTER,
+            nw: if same_prev { R_JOIN } else { R_OUTER },
+            sw: if same_next { R_JOIN } else { R_TAIL },
+        }
+    }
+}
+
+fn lift_bubble_fill(base: Color32, dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(
+            base.r().saturating_add(8),
+            base.g().saturating_add(8),
+            base.b().saturating_add(8),
+        )
+    } else {
+        Color32::from_rgb(
+            base.r().saturating_sub(6),
+            base.g().saturating_sub(6),
+            base.b().saturating_sub(6),
+        )
+    }
+}
+
+/// Build a sleek modern message bubble `Frame` with subtle hairline micro-stroke & soft static shadow.
+fn modern_bubble_frame(
+    p: &Palette,
+    is_self: bool,
+    is_hovered: bool,
+    is_search_hit: bool,
+    corners: CornerRadius,
+    margin: Margin,
+) -> Frame {
+    let base_fill = if is_self {
+        p.bubble_self_bg
+    } else {
+        p.bubble_other_bg
+    };
+    let fill = if is_hovered {
+        lift_bubble_fill(base_fill, p.dark)
+    } else {
+        base_fill
+    };
+    let stroke = if is_search_hit {
+        Stroke::new(2.0_f32, p.warn_amber)
+    } else {
+        let b = if is_self {
+            p.bubble_self_border
+        } else {
+            p.bubble_other_border
+        };
+        let alpha = if p.dark { 62 } else { 95 };
+        Stroke::new(
+            0.75_f32,
+            Color32::from_rgba_unmultiplied(b.r(), b.g(), b.b(), alpha),
+        )
+    };
+    let shadow = Shadow {
+        offset: [0, 1],
+        blur: if p.dark { 4 } else { 5 },
+        spread: 0,
+        color: Color32::from_black_alpha(if p.dark { 48 } else { 16 }),
+    };
+    Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .shadow(shadow)
+        .corner_radius(corners)
+        .inner_margin(margin)
+}
+
+fn is_pure_plain_text(text: &str) -> bool {
+    if text.trim().is_empty() || text.contains('@') || !extract_urls(text).is_empty() {
+        return false;
+    }
+    !emoji::split_text_and_emojis(text)
+        .iter()
+        .any(|s| matches!(s, TextSegment::Emoji { .. }))
+}
+
+/// Measure exact laid-out width of plain text using `egui`'s own `Fonts::layout`, and decide
+/// whether the compact timestamp fits inline on the last visual line without wrapping or overlap.
+fn measure_plain_bubble_width(
+    ui: &egui::Ui,
+    text: &str,
+    ts_text: &str,
+    max_bubble_w: f32,
+) -> BubbleLayoutPlan {
+    let body_font = egui::TextStyle::Body.resolve(ui.style());
+    let ts_font = egui::FontId::proportional(10.5);
+    let ts_w = ui.fonts(|f| {
+        f.layout_no_wrap(ts_text.to_string(), ts_font, Color32::WHITE)
+            .size()
+            .x
+    });
+    if text.trim().is_empty() {
+        return BubbleLayoutPlan {
+            inner_w: (ts_w + 12.0).clamp(48.0, max_bubble_w),
+            inline_ts: false,
+        };
+    }
+
+    let galley = ui.fonts(|f| {
+        f.layout(
+            text.to_string(),
+            body_font,
+            Color32::WHITE,
+            max_bubble_w,
+        )
+    });
+    let mut max_line_w = 0.0_f32;
+    let mut last_line_w = 0.0_f32;
+    for row in &galley.rows {
+        let rw = row.rect.width();
+        max_line_w = max_line_w.max(rw);
+        last_line_w = rw;
+    }
+
+    const TS_GAP: f32 = 12.0;
+    let inline_ts = !galley.rows.is_empty() && (last_line_w + TS_GAP + ts_w + 3.0 <= max_bubble_w);
+    let inner_w = if inline_ts {
+        max_line_w
+            .max(last_line_w + TS_GAP + ts_w)
+            .add_cushion(3.0)
+            .clamp(48.0, max_bubble_w)
+    } else {
+        max_line_w
+            .max(ts_w)
+            .add_cushion(3.0)
+            .clamp(48.0, max_bubble_w)
+    };
+    BubbleLayoutPlan { inner_w, inline_ts }
+}
+
+trait FloatCushion {
+    fn add_cushion(self, extra: f32) -> f32;
+}
+
+impl FloatCushion for f32 {
+    fn add_cushion(self, extra: f32) -> f32 {
+        (self + extra).ceil()
+    }
+}
+
+fn measure_rich_or_plain_width(ui: &egui::Ui, text: &str, max_bubble_w: f32) -> f32 {
+    let body_font = egui::TextStyle::Body.resolve(ui.style());
+    let mut max_w = 0.0_f32;
+    for line in text.lines() {
+        let segs = emoji::split_text_and_emojis(line);
+        let mut line_w = 0.0_f32;
+        let has_at = line.contains('@');
+        for seg in segs {
+            match seg {
+                TextSegment::Emoji { .. } => {
+                    line_w += 21.0;
+                }
+                TextSegment::Text(chunk) => {
+                    let w = ui.fonts(|f| {
+                        f.layout_no_wrap(chunk.to_string(), body_font.clone(), Color32::WHITE)
+                            .size()
+                            .x
+                    });
+                    line_w += if has_at { w * 1.07 + 4.0 } else { w + 3.0 };
+                }
+            }
+        }
+        max_w = max_w.max(line_w.min(max_bubble_w));
+    }
+    (max_w + 6.0).ceil().clamp(48.0, max_bubble_w)
+}
+
 #[cfg(test)]
 mod mention_tests {
     use super::*;
+
+    #[test]
+    fn smart_bubble_corner_radius_groups_and_tails_properly() {
+        // Standalone outgoing bubble: smooth 17px outer corners, subtle 5px bottom-right tail
+        let single_me = bubble_corner_radius(true, false, false);
+        assert_eq!((single_me.nw, single_me.ne, single_me.sw, single_me.se), (17, 17, 17, 5));
+
+        // Middle outgoing bubble in a burst: flat joined right edge (ne=5, se=5)
+        let mid_me = bubble_corner_radius(true, true, true);
+        assert_eq!((mid_me.nw, mid_me.ne, mid_me.sw, mid_me.se), (17, 5, 17, 5));
+
+        // First incoming bubble in a burst: top-left 17px, bottom-left 5px seam
+        let first_other = bubble_corner_radius(false, false, true);
+        assert_eq!(
+            (first_other.nw, first_other.ne, first_other.sw, first_other.se),
+            (17, 17, 5, 17)
+        );
+    }
+
+    #[test]
+    fn bubble_cluster_splits_after_five_minute_gap() {
+        let a = DisplayGroupMeta {
+            sender_id: "u1",
+            is_self: true,
+            first_ts_ms: 1_000_000,
+            last_ts_ms: 1_000_000,
+            day_key: Some((2026, 12, 25)),
+        };
+        let b_close = DisplayGroupMeta {
+            first_ts_ms: 1_120_000,
+            last_ts_ms: 1_120_000,
+            ..a
+        };
+        let c_far = DisplayGroupMeta {
+            first_ts_ms: 1_400_000,
+            last_ts_ms: 1_400_000,
+            ..a
+        };
+        assert!(are_same_bubble_cluster(&a, &b_close));
+        assert!(!are_same_bubble_cluster(&a, &c_far));
+    }
 
     #[test]
     fn splits_mentions_with_multword_vietnamese_names_and_ignores_emails() {
