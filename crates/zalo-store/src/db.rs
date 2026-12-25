@@ -165,7 +165,7 @@ impl MessageStore {
     /// scan (`'local_' <= msg_id < 'local`'`) and `idx_messages_thread_ts` so startup
     /// stays under ~1ms even with 100,000+ stored messages.
     fn heal_duplicate_local_media(&self) -> Result<()> {
-        let locals: Vec<(
+        type LocalMediaRow = (
             String,
             Option<String>,
             String,
@@ -175,7 +175,8 @@ impl MessageStore {
             Option<String>,
             Option<String>,
             i64,
-        )> = {
+        );
+        let locals: Vec<LocalMediaRow> = {
             let mut stmt = self.conn.prepare(
                 "SELECT msg_id, cli_msg_id, thread_id, msg_type, media_hash, thumb_hash, media_url, media_thumb_url, ts_ms
                  FROM messages
@@ -1178,6 +1179,43 @@ pub fn format_sidebar_preview(
             params![msg_id, updated],
         )?;
         Ok(())
+    }
+
+    /// List recent distinct non-self senders in a group thread for instant `@mention` autocomplete,
+    /// ordered by most recently active, enriched with display name & avatar from `threads`.
+    pub fn list_group_recent_senders(
+        &self,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String, Option<String>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.sender_id,
+                    COALESCE(
+                        NULLIF(t.name, ''),
+                        NULLIF(MAX(m.sender_name), ''),
+                        m.sender_id
+                    ) AS best_name,
+                    t.avatar
+             FROM messages m
+             LEFT JOIN threads t ON t.id = m.sender_id
+             WHERE m.thread_id = ?1
+               AND m.is_self = 0
+               AND m.sender_id != ''
+               AND m.sender_id GLOB '[0-9]*'
+             GROUP BY m.sender_id
+             ORDER BY MAX(m.ts_ms) DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![thread_id, limit as i64], |r| {
+            let uid: String = r.get(0)?;
+            let name: String = r.get(1)?;
+            let avatar: Option<String> = r.get(2)?;
+            Ok((uid, name, avatar))
+        })?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .filter(|(uid, _, _)| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()))
+            .collect())
     }
 
     /// Look up the best known display name for a numeric UID from `threads` or recent `messages`.
@@ -2401,5 +2439,55 @@ mod tests {
         assert_eq!(starred.len(), 1);
         assert_eq!(starred[0].msg_id, "m_star");
         assert_eq!(starred[0].thread_name, "An");
+
+        // Group recent senders lookup
+        let gm1 = MessageRecord {
+            msg_id: "gm1".into(),
+            cli_msg_id: None,
+            thread_id: "9001".into(),
+            sender_id: "1001".into(),
+            sender_name: "An".into(),
+            is_self: false,
+            content: "Chào nhóm".into(),
+            msg_type: "webchat".into(),
+            media_hash: None,
+            media_url: None,
+            media_thumb_url: None,
+            thumb_hash: None,
+            media_filename: None,
+            media_size_bytes: None,
+            reactions_json: None,
+            is_recalled: false,
+            ts_ms: 600,
+            synced_remote: false,
+        };
+        let gm2 = MessageRecord {
+            msg_id: "gm2".into(),
+            cli_msg_id: None,
+            thread_id: "9001".into(),
+            sender_id: "2002".into(),
+            sender_name: "Bình".into(),
+            is_self: false,
+            content: "Ok nha".into(),
+            msg_type: "webchat".into(),
+            media_hash: None,
+            media_url: None,
+            media_thumb_url: None,
+            thumb_hash: None,
+            media_filename: None,
+            media_size_bytes: None,
+            reactions_json: None,
+            is_recalled: false,
+            ts_ms: 700,
+            synced_remote: false,
+        };
+        store.insert_message_with_options(&gm1, true, false).expect("gm1");
+        store.insert_message_with_options(&gm2, true, false).expect("gm2");
+        let senders = store.list_group_recent_senders("9001", 20).expect("senders");
+        assert_eq!(senders.len(), 2);
+        assert_eq!(senders[0].0, "2002");
+        assert_eq!(senders[0].1, "Bình");
+        assert_eq!(senders[1].0, "1001");
+        assert_eq!(senders[1].1, "An");
     }
 }

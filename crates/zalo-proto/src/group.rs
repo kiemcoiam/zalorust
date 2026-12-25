@@ -22,6 +22,8 @@ pub struct GroupInfo {
     pub total_member: usize,
     pub version: String,
     pub desc: String,
+    #[serde(default)]
+    pub member_ids: Vec<String>,
 }
 
 impl GroupInfo {
@@ -214,13 +216,52 @@ pub fn parse_group_info_response(resp: &Value) -> Vec<GroupInfo> {
             .unwrap_or("")
             .to_string();
 
+        let mut member_ids: Vec<String> = Vec::new();
+        let mut push_uid = |raw: &str| {
+            let clean = raw.split('_').next().unwrap_or(raw).trim();
+            if !clean.is_empty()
+                && clean.bytes().all(|b| b.is_ascii_digit())
+                && !member_ids.iter().any(|existing| existing == clean)
+            {
+                member_ids.push(clean.to_string());
+            }
+        };
+        if let Some(arr) = info.get("memVerList").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = value_as_string(item) {
+                    push_uid(&s);
+                }
+            }
+        }
+        if let Some(arr) = info.get("memberIds").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = value_as_string(item) {
+                    push_uid(&s);
+                }
+            }
+        }
+        if let Some(arr) = info.get("currentMems").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = value_as_string(item) {
+                    push_uid(&s);
+                } else if let Some(s) = item
+                    .get("id")
+                    .or_else(|| item.get("uid"))
+                    .and_then(value_as_string)
+                {
+                    push_uid(&s);
+                }
+            }
+        }
+
         groups.push(GroupInfo {
             id: gid.clone(),
             name,
             avatar,
-            total_member,
+            total_member: total_member.max(member_ids.len()),
             version,
             desc,
+            member_ids,
         });
     }
     groups
@@ -418,7 +459,9 @@ mod tests {
                         "fullAvt": "https://s120-ava-grp-talk.zadn.vn/g100.jpg",
                         "totalMember": 8,
                         "version": "12",
-                        "desc": "Dev group"
+                        "desc": "Dev group",
+                        "memVerList": ["111_0", "222_4", "111_2"],
+                        "memberIds": ["333"]
                     }
                 }
             }
@@ -429,6 +472,7 @@ mod tests {
         assert_eq!(infos[0].name, "Team ZaloRust");
         assert_eq!(infos[0].total_member, 8);
         assert_eq!(infos[0].version, "12");
+        assert_eq!(infos[0].member_ids, vec!["111", "222", "333"]);
     }
 
     #[test]

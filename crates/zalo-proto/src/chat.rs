@@ -72,6 +72,41 @@ pub struct QuoteRef {
     pub ts_ms: i64,
 }
 
+/// Zalo group mention descriptor (`mentionInfo` entry).
+///
+/// `pos` and `len` are measured in UTF-16 code units (matching Zalo Web/iOS/Android).
+/// For `@All`, `uid` is `"-1"` and `mention_type` is `1`; for an individual member, `mention_type` is `0`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MentionSpec {
+    pub pos: usize,
+    pub len: usize,
+    pub uid: String,
+    #[serde(rename = "type")]
+    pub mention_type: u8,
+}
+
+impl MentionSpec {
+    pub fn user(uid: impl Into<String>, pos: usize, len: usize) -> Self {
+        let uid = uid.into();
+        let mention_type = if uid == "-1" { 1 } else { 0 };
+        Self {
+            pos,
+            len,
+            uid,
+            mention_type,
+        }
+    }
+
+    pub fn all(pos: usize, len: usize) -> Self {
+        Self {
+            pos,
+            len,
+            uid: "-1".into(),
+            mention_type: 1,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StickerInfo {
     pub id: i64,
@@ -388,12 +423,89 @@ pub async fn send_group_message(session: &Session, group_id: &str, text: &str) -
     Ok(dec)
 }
 
+/// Build the Zalo `/api/group/mention` payload with serialized `mentionInfo` JSON array.
+pub fn build_group_mention_payload(
+    group_id: &str,
+    text: &str,
+    mentions: &[MentionSpec],
+    client_id: u64,
+    imei: &str,
+) -> Value {
+    let mention_info = serde_json::to_string(mentions).unwrap_or_else(|_| "[]".into());
+    obj(&[
+        ("grid", json!(group_id)),
+        ("message", json!(text)),
+        ("mentionInfo", json!(mention_info)),
+        ("visibility", json!(0)),
+        ("clientId", json!(client_id)),
+        ("imei", json!(imei)),
+        ("ttl", json!(0)),
+    ])
+}
+
+/// Send a group message with structured Zalo `@mention` metadata (`POST /api/group/mention`).
+///
+/// Falls back to standard `send_group_message` when `mentions` is empty or if a non-auth server
+/// policy rejects the mention endpoint so the message is still delivered cleanly.
+pub async fn send_group_message_with_mentions(
+    session: &Session,
+    group_id: &str,
+    text: &str,
+    mentions: &[MentionSpec],
+) -> Result<Value> {
+    if mentions.is_empty() {
+        return send_group_message(session, group_id, text).await;
+    }
+    if !session.is_logged_in() {
+        bail!("Chưa đăng nhập Zalo");
+    }
+    let client_id = now_ms();
+    let body = build_group_mention_payload(group_id, text, mentions, client_id, &session.imei);
+    let enc = session.encoded_params(&body)?;
+    let url = format!(
+        "{}/api/group/mention?{}",
+        session.domains.group,
+        session.common_params()
+    );
+    match session.post_form(&url, format!("params={enc}")).await {
+        Ok(resp) => {
+            let dec = session.maybe_decrypt(resp, session.session_key_bytes());
+            match check_decrypted_error(&dec) {
+                Ok(()) => return Ok(dec),
+                Err(e) if e.downcast_ref::<SessionError>().is_some() => return Err(e),
+                Err(e) => {
+                    tracing::warn!(
+                        "Group mention endpoint returned error ({e}); falling back to plain sendmsg"
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!("Group mention HTTP error ({e}); falling back to plain sendmsg");
+        }
+    }
+    send_group_message(session, group_id, text).await
+}
+
 /// Build the Zalo quote payload for replying to an existing message.
 pub fn build_quote_payload(
     target_id: &str,
     is_group: bool,
     text: &str,
     quote: &QuoteRef,
+    client_id: u64,
+    imei: &str,
+) -> Value {
+    build_quote_payload_with_mentions(target_id, is_group, text, quote, &[], client_id, imei)
+}
+
+/// Build the Zalo quote payload with optional group `mentionInfo` metadata.
+pub fn build_quote_payload_with_mentions(
+    target_id: &str,
+    is_group: bool,
+    text: &str,
+    quote: &QuoteRef,
+    mentions: &[MentionSpec],
     client_id: u64,
     imei: &str,
 ) -> Value {
@@ -414,6 +526,10 @@ pub fn build_quote_payload(
     if !quote.sender_id.is_empty() {
         pairs.push(("qmsgOwner", json!(quote.sender_id)));
     }
+    if is_group && !mentions.is_empty() {
+        let mention_info = serde_json::to_string(mentions).unwrap_or_else(|_| "[]".into());
+        pairs.push(("mentionInfo", json!(mention_info)));
+    }
     obj(&pairs)
 }
 
@@ -426,11 +542,31 @@ pub async fn send_reply_message(
     text: &str,
     quote: &QuoteRef,
 ) -> Result<Value> {
+    send_reply_message_with_mentions(session, thread_id, is_group, text, quote, &[]).await
+}
+
+/// Send a quoted reply message with optional group `@mention` descriptors.
+pub async fn send_reply_message_with_mentions(
+    session: &Session,
+    thread_id: &str,
+    is_group: bool,
+    text: &str,
+    quote: &QuoteRef,
+    mentions: &[MentionSpec],
+) -> Result<Value> {
     if !session.is_logged_in() {
         bail!("Chưa đăng nhập Zalo");
     }
     let client_id = now_ms();
-    let body = build_quote_payload(thread_id, is_group, text, quote, client_id, &session.imei);
+    let body = build_quote_payload_with_mentions(
+        thread_id,
+        is_group,
+        text,
+        quote,
+        mentions,
+        client_id,
+        &session.imei,
+    );
     let enc = session.encoded_params(&body)?;
     let url = if is_group {
         format!(
@@ -457,9 +593,24 @@ pub async fn send_reply_message(
         }
     }
     let short_q: String = quote.text.chars().take(70).collect();
-    let fallback_text = format!("↪ {}: \"{short_q}\"\n{text}", quote.sender_name);
+    let prefix = format!("↪ {}: \"{short_q}\"\n", quote.sender_name);
+    let fallback_text = format!("{prefix}{text}");
     if is_group {
-        send_group_message(session, thread_id, &fallback_text).await
+        if mentions.is_empty() {
+            send_group_message(session, thread_id, &fallback_text).await
+        } else {
+            let shift = prefix.encode_utf16().count();
+            let shifted: Vec<MentionSpec> = mentions
+                .iter()
+                .map(|m| MentionSpec {
+                    pos: m.pos + shift,
+                    len: m.len,
+                    uid: m.uid.clone(),
+                    mention_type: m.mention_type,
+                })
+                .collect();
+            send_group_message_with_mentions(session, thread_id, &fallback_text, &shifted).await
+        }
     } else {
         send_message(session, thread_id, &fallback_text).await
     }
@@ -2893,5 +3044,39 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn builds_group_mention_payload_with_all_and_user_entries() {
+        let mentions = vec![
+            MentionSpec::all(0, 4),
+            MentionSpec::user("123456", 5, 11),
+        ];
+        let payload = build_group_mention_payload(
+            "g999",
+            "@All @Bảo Thuận họp nhé",
+            &mentions,
+            1700000000000,
+            "imei-test",
+        );
+        assert_eq!(payload.get("grid").and_then(Value::as_str), Some("g999"));
+        assert_eq!(
+            payload.get("visibility").and_then(Value::as_i64),
+            Some(0)
+        );
+        let raw_info = payload
+            .get("mentionInfo")
+            .and_then(Value::as_str)
+            .expect("mentionInfo json string");
+        let parsed: Vec<Value> = serde_json::from_str(raw_info).expect("valid json array");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0]["uid"], "-1");
+        assert_eq!(parsed[0]["type"], 1);
+        assert_eq!(parsed[0]["pos"], 0);
+        assert_eq!(parsed[0]["len"], 4);
+        assert_eq!(parsed[1]["uid"], "123456");
+        assert_eq!(parsed[1]["type"], 0);
+        assert_eq!(parsed[1]["pos"], 5);
+        assert_eq!(parsed[1]["len"], 11);
     }
 }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc as tokio_mpsc, Semaphore};
 use zalo_proto::{
     chat, group, history, media, qr, session as zalo_session, socket, FileDoneEvent, LinkStatus,
-    PollInfo, QuoteRef, Session, SessionStatus, StickerInfo, WsClientCmd, WsCursorMap,
+    MentionSpec, PollInfo, QuoteRef, Session, SessionStatus, StickerInfo, WsClientCmd, WsCursorMap,
 };
 use zalo_store::{
     decode_rgba, generate_webp_thumbnail, CacheStats, LruMediaCache, MediaBlobMeta, MessageRecord,
@@ -84,6 +84,7 @@ pub enum UiCommand {
         thread_id: String,
         is_group: bool,
         text: String,
+        mentions: Vec<MentionSpec>,
     },
     SendTyping {
         thread_id: String,
@@ -95,6 +96,7 @@ pub enum UiCommand {
         is_group: bool,
         text: String,
         quote: QuoteRef,
+        mentions: Vec<MentionSpec>,
     },
     SendReaction {
         thread_id: String,
@@ -167,8 +169,12 @@ pub enum UiCommand {
         fallback_url: Option<String>,
         filename: String,
     },
-    UnlockVault(String),
+    UnlockVault {
+        passphrase: String,
+        remember_dpapi: bool,
+    },
     LockVault,
+    ForgetSavedVaultPassphrase,
     SyncNow,
     SaveConfig(Box<AppConfig>),
     ConnectCloudOAuth {
@@ -214,6 +220,13 @@ pub struct StickerPreview {
 }
 
 #[derive(Debug, Clone)]
+pub struct GroupMember {
+    pub uid: String,
+    pub name: String,
+    pub avatar: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum WorkerEvent {
     ConfigLoaded(Box<AppConfig>),
     StatusBanner(String),
@@ -242,6 +255,10 @@ pub enum WorkerEvent {
     ThreadMediaLoaded {
         thread_id: String,
         items: Vec<MessageRecord>,
+    },
+    GroupMembersLoaded {
+        thread_id: String,
+        members: Vec<GroupMember>,
     },
     MessageSendAck {
         local_id: String,
@@ -356,6 +373,15 @@ enum BgTaskResult {
     MediaDrainFinished {
         uploaded: usize,
     },
+    VaultDerived {
+        result: Result<VaultKey, String>,
+        is_auto: bool,
+        save_passphrase: Option<String>,
+    },
+    GroupMembersFetched {
+        thread_id: String,
+        members: Vec<GroupMember>,
+    },
 }
 
 struct DownloadedMediaJob {
@@ -435,7 +461,24 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
             let mut vault_sync_running = false;
             let mut cloud_fetch_in_flight: HashSet<String> = HashSet::new();
             let mut auto_fetched_threads: HashSet<String> = HashSet::new();
+            let mut fetched_group_members: HashSet<String> = HashSet::new();
             let mut last_seen_sent: HashMap<String, String> = HashMap::new();
+
+            // Auto-unlock E2EE Vault in a background thread if user saved DPAPI-sealed passphrase
+            if config.sync.auto_unlock_vault && !config.sync.saved_vault_passphrase.trim().is_empty()
+            {
+                let saved_pass = config.sync.saved_vault_passphrase.clone();
+                let bg_c = bg_tx.clone();
+                std::thread::spawn(move || {
+                    let result = VaultKey::derive_from_passphrase(&saved_pass, b"zalorust-vault-v1")
+                        .map_err(|e| e.to_string());
+                    let _ = bg_c.send(BgTaskResult::VaultDerived {
+                        result,
+                        is_auto: true,
+                        save_passphrase: None,
+                    });
+                });
+            }
 
             if secure_store::load_session_secure(&mut session, &data_dir).unwrap_or(false)
                 && session.is_logged_in()
@@ -859,6 +902,30 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                             err,
                                         });
                                     });
+                                }
+
+                                // Instant local recent senders + one-shot background group member fetch for `@mention`
+                                if is_group_tid {
+                                    if let Ok(local_senders) = store.list_group_recent_senders(&tid, 80) {
+                                        let members: Vec<GroupMember> = local_senders
+                                            .into_iter()
+                                            .map(|(uid, name, avatar)| GroupMember { uid, name, avatar })
+                                            .collect();
+                                        if !members.is_empty() {
+                                            emit(WorkerEvent::GroupMembersLoaded {
+                                                thread_id: tid.clone(),
+                                                members,
+                                            });
+                                        }
+                                    }
+                                    if session.is_logged_in() && fetched_group_members.insert(tid.clone()) {
+                                        spawn_group_members_fetch(
+                                            session.clone(),
+                                            tid.clone(),
+                                            data_dir.join("messages.db"),
+                                            bg_tx.clone(),
+                                        );
+                                    }
                                 }
 
                                 // Non-blocking peer online/last-active probe for 1-1 chats
@@ -1300,9 +1367,19 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                     Err(e) => emit(WorkerEvent::Error(format!("Lỗi tìm kiếm: {e}"))),
                                 }
                             }
-                            UiCommand::SendMessage { local_id, thread_id, is_group, text } => {
+                            UiCommand::SendMessage { local_id, thread_id, is_group, text, mentions } => {
                                 let res = if is_group {
-                                    chat::send_group_message(&session, &thread_id, &text).await
+                                    if mentions.is_empty() {
+                                        chat::send_group_message(&session, &thread_id, &text).await
+                                    } else {
+                                        chat::send_group_message_with_mentions(
+                                            &session,
+                                            &thread_id,
+                                            &text,
+                                            &mentions,
+                                        )
+                                        .await
+                                    }
                                 } else {
                                     chat::send_message(&session, &thread_id, &text).await
                                 };
@@ -1341,8 +1418,16 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                     }
                                 }
                             }
-                            UiCommand::SendReplyMessage { local_id, thread_id, is_group, text, quote } => {
-                                let res = chat::send_reply_message(&session, &thread_id, is_group, &text, &quote).await;
+                            UiCommand::SendReplyMessage { local_id, thread_id, is_group, text, quote, mentions } => {
+                                let res = chat::send_reply_message_with_mentions(
+                                    &session,
+                                    &thread_id,
+                                    is_group,
+                                    &text,
+                                    &quote,
+                                    &mentions,
+                                )
+                                .await;
                                 match res {
                                     Ok(resp) => {
                                         let now = chrono::Utc::now().timestamp_millis();
@@ -1970,32 +2055,47 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                     ctx_clone.request_repaint();
                                 });
                             }
-                            UiCommand::UnlockVault(passphrase) => {
-                                match VaultKey::derive_from_passphrase(&passphrase, b"zalorust-vault-v1") {
-                                    Ok(key) => {
-                                        vault_key = Some(key.clone());
-                                        emit(WorkerEvent::VaultStateChanged { unlocked: true });
-                                        emit(WorkerEvent::StatusBanner(
-                                            "Đã mở khóa E2EE Vault trong RAM. Đang kiểm tra hàng đợi ảnh/tệp...".into(),
-                                        ));
-                                        if config.sync.auto_archive_media {
-                                            if let Ok(n) = run_media_archive_drain(&data_dir, &config, key, &store, &cache).await {
-                                                if n > 0 {
-                                                    emit(WorkerEvent::StatusBanner(format!(
-                                                        "Đã archive E2EE {n} ảnh/tệp lên Vault trước khi link hết hạn."
-                                                    )));
-                                                }
-                                            }
-                                            emit_stats(&store, &cache, &emit);
-                                        }
-                                    }
-                                    Err(e) => emit(WorkerEvent::Error(format!("Lỗi tạo khóa E2EE: {e}"))),
-                                }
+                            UiCommand::UnlockVault {
+                                passphrase,
+                                remember_dpapi,
+                            } => {
+                                emit(WorkerEvent::StatusBanner(
+                                    "Đang mở khóa E2EE Vault (Argon2id)...".into(),
+                                ));
+                                let bg_c = bg_tx.clone();
+                                let pass_for_save = if remember_dpapi {
+                                    Some(passphrase.clone())
+                                } else {
+                                    None
+                                };
+                                std::thread::spawn(move || {
+                                    let result = VaultKey::derive_from_passphrase(
+                                        &passphrase,
+                                        b"zalorust-vault-v1",
+                                    )
+                                    .map_err(|e| e.to_string());
+                                    let _ = bg_c.send(BgTaskResult::VaultDerived {
+                                        result,
+                                        is_auto: false,
+                                        save_passphrase: pass_for_save,
+                                    });
+                                });
                             }
                             UiCommand::LockVault => {
                                 vault_key = None;
                                 emit(WorkerEvent::VaultStateChanged { unlocked: false });
-                                emit(WorkerEvent::StatusBanner("Đã khóa E2EE Vault (xóa khóa khỏi RAM).".into()));
+                                emit(WorkerEvent::StatusBanner(
+                                    "Đã khóa E2EE Vault (xóa khóa khỏi RAM).".into(),
+                                ));
+                            }
+                            UiCommand::ForgetSavedVaultPassphrase => {
+                                config.sync.saved_vault_passphrase.clear();
+                                config.sync.auto_unlock_vault = false;
+                                let _ = config.save_to_dir(&data_dir);
+                                emit(WorkerEvent::ConfigLoaded(Box::new(config.clone())));
+                                emit(WorkerEvent::StatusBanner(
+                                    "Đã xóa mật khẩu E2EE đã lưu trong Windows DPAPI.".into(),
+                                ));
                             }
                             UiCommand::SyncNow => {
                                 let Some(key) = vault_key.clone() else {
@@ -2131,7 +2231,14 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                 });
                             }
                             UiCommand::SaveConfig(new_cfg) => {
-                                let new_cfg = *new_cfg;
+                                let mut new_cfg = *new_cfg;
+                                if new_cfg.sync.saved_vault_passphrase.is_empty()
+                                    && !config.sync.saved_vault_passphrase.is_empty()
+                                    && new_cfg.sync.auto_unlock_vault
+                                {
+                                    new_cfg.sync.saved_vault_passphrase =
+                                        config.sync.saved_vault_passphrase.clone();
+                                }
                                 match new_cfg.save_to_dir(&data_dir) {
                                     Ok(()) => {
                                         let _ = cache.set_max_bytes(new_cfg.max_cache_bytes());
@@ -2783,6 +2890,73 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                 if uploaded > 0 {
                                     tracing::info!("Background Vault Archiver uploaded {uploaded} E2EE blobs");
                                     emit_stats(&store, &cache, &emit);
+                                }
+                            }
+                            BgTaskResult::VaultDerived {
+                                result,
+                                is_auto,
+                                save_passphrase,
+                            } => match result {
+                                Ok(key) => {
+                                    vault_key = Some(key.clone());
+                                    emit(WorkerEvent::VaultStateChanged { unlocked: true });
+                                    if let Some(pass) = save_passphrase {
+                                        config.sync.saved_vault_passphrase = pass;
+                                        config.sync.auto_unlock_vault = true;
+                                        let _ = config.save_to_dir(&data_dir);
+                                        emit(WorkerEvent::ConfigLoaded(Box::new(config.clone())));
+                                    }
+                                    if is_auto {
+                                        tracing::info!(
+                                            "Auto-unlocked E2EE Vault via Windows DPAPI at startup"
+                                        );
+                                    } else {
+                                        emit(WorkerEvent::StatusBanner(
+                                            "🔓 Đã mở khóa Kho E2EE. Đang kiểm tra hàng đợi sao lưu ở nền..."
+                                                .into(),
+                                        ));
+                                    }
+                                    if config.sync.auto_archive_media && !vault_sync_running {
+                                        vault_sync_running = true;
+                                        let dir_c = data_dir.clone();
+                                        let cfg_c = config.clone();
+                                        let bg_c = bg_tx.clone();
+                                        let rt_handle = tokio::runtime::Handle::current();
+                                        std::thread::spawn(move || {
+                                            rt_handle.block_on(async move {
+                                                let uploaded = async {
+                                                    let bg_store = MessageStore::open(
+                                                        &dir_c.join("messages.db"),
+                                                    )?;
+                                                    let bg_cache = LruMediaCache::new(
+                                                        dir_c.join("media_cache"),
+                                                        cfg_c.max_cache_bytes(),
+                                                    )?;
+                                                    run_media_archive_drain(
+                                                        &dir_c, &cfg_c, key, &bg_store, &bg_cache,
+                                                    )
+                                                    .await
+                                                }
+                                                .await
+                                                .unwrap_or(0);
+                                                let _ = bg_c.send(BgTaskResult::MediaDrainFinished {
+                                                    uploaded,
+                                                });
+                                            });
+                                        });
+                                    }
+                                }
+                                Err(e) => {
+                                    if is_auto {
+                                        tracing::warn!("DPAPI Vault auto-unlock failed: {e}");
+                                    } else {
+                                        emit(WorkerEvent::Error(format!("Lỗi tạo khóa E2EE: {e}")));
+                                    }
+                                }
+                            },
+                            BgTaskResult::GroupMembersFetched { thread_id, members } => {
+                                if !members.is_empty() {
+                                    emit(WorkerEvent::GroupMembersLoaded { thread_id, members });
                                 }
                             }
                         }
@@ -4131,4 +4305,118 @@ fn guess_mime(filename: &str) -> &'static str {
         Some("pdf") => "application/pdf",
         _ => "application/octet-stream",
     }
+}
+
+/// Fetch real group member UIDs (`memVerList` via `/api/group/getmg-v2`), merge with local SQLite
+/// contacts & recent speakers first, and batch-resolve unknown names via `getprofiles/v2`
+/// (anti-ban capped to at most 80 unresolved members per group).
+fn spawn_group_members_fetch(
+    session: Session,
+    thread_id: String,
+    db_path: PathBuf,
+    bg_tx: tokio_mpsc::UnboundedSender<BgTaskResult>,
+) {
+    tokio::spawn(async move {
+        let own_uid = session.own_uid();
+        let remote_uids: Vec<String> = match group::get_group_info(&session, std::slice::from_ref(&thread_id)).await {
+            Ok(infos) => infos
+                .into_iter()
+                .find(|g| g.id == thread_id)
+                .map(|g| {
+                    g.member_ids
+                        .into_iter()
+                        .filter(|u| !u.is_empty() && u != &own_uid)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(e) => {
+                tracing::debug!("get_group_info for mention autocomplete skipped ({thread_id}): {e}");
+                Vec::new()
+            }
+        };
+
+        let db_tid = thread_id.clone();
+        let db_uids = remote_uids.clone();
+        let (recent_senders, mut known_map) = tokio::task::spawn_blocking(move || {
+            let mut recent: Vec<(String, String, Option<String>)> = Vec::new();
+            let mut map: HashMap<String, (String, Option<String>)> = HashMap::new();
+            if let Ok(st) = MessageStore::open(&db_path) {
+                if let Ok(list) = st.list_group_recent_senders(&db_tid, 100) {
+                    for (uid, name, avt) in list {
+                        map.insert(uid.clone(), (name.clone(), avt.clone()));
+                        recent.push((uid, name, avt));
+                    }
+                }
+                for uid in &db_uids {
+                    if map.contains_key(uid) {
+                        continue;
+                    }
+                    if let Ok(Some(t)) = st.get_thread_by_id(uid) {
+                        if !t.name.trim().is_empty() && t.name != *uid {
+                            map.insert(uid.clone(), (t.name, t.avatar));
+                            continue;
+                        }
+                    }
+                    if let Some(name) = st.lookup_sender_display_name(uid) {
+                        map.insert(uid.clone(), (name, None));
+                    }
+                }
+            }
+            (recent, map)
+        })
+        .await
+        .unwrap_or_default();
+
+        // Anti-ban cap: resolve at most 80 unknown UIDs via getprofiles/v2
+        let unresolved: Vec<String> = remote_uids
+            .iter()
+            .filter(|uid| !known_map.contains_key(*uid))
+            .take(80)
+            .cloned()
+            .collect();
+        if !unresolved.is_empty() {
+            if let Ok(profiles) = chat::get_user_profiles(&session, &unresolved).await {
+                for prof in profiles {
+                    if !prof.name.trim().is_empty() {
+                        known_map.insert(prof.id, (prof.name, prof.avatar));
+                    }
+                }
+            }
+        }
+
+        // Assemble final ordered list: recent active group speakers first, then remaining members A-Z
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out: Vec<GroupMember> = Vec::new();
+        for (uid, name, avatar) in recent_senders {
+            if uid != own_uid && seen.insert(uid.clone()) {
+                let (best_name, best_avt) = known_map
+                    .get(&uid)
+                    .cloned()
+                    .unwrap_or((name, avatar));
+                out.push(GroupMember {
+                    uid,
+                    name: best_name,
+                    avatar: best_avt,
+                });
+            }
+        }
+        let mut rest: Vec<GroupMember> = Vec::new();
+        for uid in remote_uids {
+            if uid == own_uid || !seen.insert(uid.clone()) {
+                continue;
+            }
+            if let Some((name, avatar)) = known_map.remove(&uid) {
+                if !name.trim().is_empty() {
+                    rest.push(GroupMember { uid, name, avatar });
+                }
+            }
+        }
+        rest.sort_by_key(|a| a.name.to_lowercase());
+        out.extend(rest);
+
+        let _ = bg_tx.send(BgTaskResult::GroupMembersFetched {
+            thread_id,
+            members: out,
+        });
+    });
 }

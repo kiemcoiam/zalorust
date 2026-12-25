@@ -46,6 +46,42 @@ pub const DEFAULT_UPDATE_MANIFEST_URL: &str =
         None => "https://api.github.com/repos/kiemcoiam/zalorust/releases/latest",
     };
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickReply {
+    /// Short trigger keyword without leading `/` (e.g. `stk`, `dc`, `chao`).
+    pub shortcut: String,
+    /// Brief display label shown in the `/` popup.
+    pub title: String,
+    /// Full message body inserted into the composer.
+    pub content: String,
+}
+
+pub fn default_quick_replies() -> Vec<QuickReply> {
+    vec![
+        QuickReply {
+            shortcut: "chao".into(),
+            title: "Chào hỏi nhanh".into(),
+            content: "Chào bạn, mình có thể hỗ trợ gì cho bạn ạ?".into(),
+        },
+        QuickReply {
+            shortcut: "camon".into(),
+            title: "Cảm ơn".into(),
+            content: "Cảm ơn bạn nhiều nhé! Cần gì cứ nhắn mình nha.".into(),
+        },
+        QuickReply {
+            shortcut: "ok".into(),
+            title: "Xác nhận đã nhận".into(),
+            content: "Mình đã nhận thông tin, để mình kiểm tra và phản hồi sớm nhất nhé.".into(),
+        },
+        QuickReply {
+            shortcut: "stk".into(),
+            title: "Thông tin chuyển khoản".into(),
+            content: "Thông tin chuyển khoản:\n- Ngân hàng: \n- Số TK: \n- Chủ TK: ".into(),
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
@@ -63,6 +99,8 @@ pub struct DesktopConfig {
     pub start_on_dashboard: bool,
     pub compact_mode: bool,
     pub sidebar_collapsed: bool,
+    #[serde(default = "default_quick_replies")]
+    pub quick_replies: Vec<QuickReply>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +110,10 @@ pub struct SyncConfig {
     pub use_s3_sync: bool,
     pub auto_archive_media: bool,
     pub auto_sync_interval_secs: u64,
+    /// Automatically unlock the E2EE Vault at startup using the DPAPI-sealed passphrase below.
+    pub auto_unlock_vault: bool,
+    /// E2EE Vault passphrase (always sealed via Windows DPAPI `dpapi:...` before hitting disk).
+    pub saved_vault_passphrase: String,
     pub hot_s3: S3EndpointConfig,
     pub cold_s3: S3EndpointConfig,
     pub onedrive: OAuthCloudConfig,
@@ -169,6 +211,7 @@ impl Default for DesktopConfig {
             start_on_dashboard: true,
             compact_mode: false,
             sidebar_collapsed: false,
+            quick_replies: default_quick_replies(),
         }
     }
 }
@@ -191,6 +234,8 @@ impl Default for SyncConfig {
             use_s3_sync: false,
             auto_archive_media: true,
             auto_sync_interval_secs: 45,
+            auto_unlock_vault: true,
+            saved_vault_passphrase: String::new(),
             hot_s3: S3EndpointConfig {
                 endpoint: "https://<account_id>.r2.cloudflarestorage.com".into(),
                 bucket: "zalorust-hot".into(),
@@ -289,6 +334,11 @@ impl AppConfig {
         if let Ok(unsealed) = secure_store::unseal_secret_string(&cfg.sync.gdrive.client_secret) {
             cfg.sync.gdrive.client_secret = unsealed;
         }
+        if let Ok(unsealed) =
+            secure_store::unseal_secret_string(&cfg.sync.saved_vault_passphrase)
+        {
+            cfg.sync.saved_vault_passphrase = unsealed;
+        }
         if cfg.sync.backend == StorageBackend::Local && cfg.sync.use_s3_sync {
             cfg.sync.backend = StorageBackend::S3;
         }
@@ -314,6 +364,8 @@ impl AppConfig {
             secure_store::seal_secret_string(&to_write.sync.gdrive.refresh_token)?;
         to_write.sync.gdrive.client_secret =
             secure_store::seal_secret_string(&to_write.sync.gdrive.client_secret)?;
+        to_write.sync.saved_vault_passphrase =
+            secure_store::seal_secret_string(&to_write.sync.saved_vault_passphrase)?;
 
         let serialized = toml::to_string_pretty(&to_write)?;
         let path = Self::path_in(data_dir);
@@ -350,6 +402,12 @@ mod tests {
         cfg.sync.onedrive.refresh_token = "ONEDRIVE_REFRESH_SECRET".into();
         cfg.sync.gdrive.refresh_token = "GDRIVE_REFRESH_SECRET".into();
         cfg.sync.gdrive.client_secret = "GDRIVE_CLIENT_SECRET".into();
+        cfg.sync.saved_vault_passphrase = "MY_E2EE_MASTER_PASS".into();
+        cfg.desktop.quick_replies.push(QuickReply {
+            shortcut: "dc".into(),
+            title: "Địa chỉ kho".into(),
+            content: "123 Đường ABC, TP.HCM".into(),
+        });
 
         cfg.save_to_dir(&dir).expect("save config");
         let on_disk = fs::read_to_string(AppConfig::path_in(&dir)).expect("read toml");
@@ -361,6 +419,7 @@ mod tests {
             assert!(!on_disk.contains("ONEDRIVE_REFRESH_SECRET"));
             assert!(!on_disk.contains("GDRIVE_REFRESH_SECRET"));
             assert!(!on_disk.contains("GDRIVE_CLIENT_SECRET"));
+            assert!(!on_disk.contains("MY_E2EE_MASTER_PASS"));
             assert!(on_disk.contains("dpapi:"));
         }
 
@@ -375,6 +434,8 @@ mod tests {
         assert_eq!(loaded.sync.onedrive.refresh_token, "ONEDRIVE_REFRESH_SECRET");
         assert_eq!(loaded.sync.gdrive.refresh_token, "GDRIVE_REFRESH_SECRET");
         assert_eq!(loaded.sync.gdrive.client_secret, "GDRIVE_CLIENT_SECRET");
+        assert_eq!(loaded.sync.saved_vault_passphrase, "MY_E2EE_MASTER_PASS");
+        assert!(loaded.desktop.quick_replies.iter().any(|q| q.shortcut == "dc"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -391,5 +452,8 @@ dark_mode = true
         assert!(!parsed.desktop.compact_mode);
         assert!(!parsed.desktop.sidebar_collapsed);
         assert!(parsed.desktop.dark_mode);
+        assert!(!parsed.desktop.quick_replies.is_empty());
+        assert!(parsed.sync.auto_unlock_vault);
+        assert!(parsed.sync.saved_vault_passphrase.is_empty());
     }
 }
