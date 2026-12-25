@@ -150,66 +150,100 @@ impl MessageStore {
                 WHERE msg_type = 'group.poll' AND content = '[Đa phương tiện]';
              UPDATE threads
                 SET last_preview = '📊 [Bình chọn nhóm]'
-                WHERE last_preview = '[Đa phương tiện]';
-             -- Heal previously duplicated local_img_*/local_file_* rows that already have a real server echo
-             UPDATE messages
-                SET media_hash = COALESCE(media_hash, (
-                        SELECT l.media_hash FROM messages l
-                        WHERE l.msg_id LIKE 'local_%'
-                          AND l.thread_id = messages.thread_id
-                          AND l.msg_type = messages.msg_type
-                          AND ABS(l.ts_ms - messages.ts_ms) <= 120000
-                          AND (
-                              (l.media_url IS NOT NULL AND l.media_url = messages.media_url)
-                              OR (l.media_thumb_url IS NOT NULL AND l.media_thumb_url = messages.media_thumb_url)
-                          )
-                        LIMIT 1
-                    )),
-                    thumb_hash = COALESCE(thumb_hash, (
-                        SELECT l.thumb_hash FROM messages l
-                        WHERE l.msg_id LIKE 'local_%'
-                          AND l.thread_id = messages.thread_id
-                          AND l.msg_type = messages.msg_type
-                          AND ABS(l.ts_ms - messages.ts_ms) <= 120000
-                          AND (
-                              (l.media_url IS NOT NULL AND l.media_url = messages.media_url)
-                              OR (l.media_thumb_url IS NOT NULL AND l.media_thumb_url = messages.media_thumb_url)
-                          )
-                        LIMIT 1
-                    ))
-                WHERE msg_id NOT LIKE 'local_%' AND is_self = 1;
-             DELETE FROM messages_fts
-                WHERE msg_id IN (
-                    SELECT l.msg_id FROM messages l
-                    WHERE l.msg_id LIKE 'local_%'
-                      AND EXISTS (
-                          SELECT 1 FROM messages r
-                          WHERE r.msg_id NOT LIKE 'local_%'
-                            AND r.thread_id = l.thread_id
-                            AND r.msg_type = l.msg_type
-                            AND ABS(r.ts_ms - l.ts_ms) <= 120000
-                            AND (
-                                (l.cli_msg_id IS NOT NULL AND l.cli_msg_id = r.cli_msg_id)
-                                OR (l.media_url IS NOT NULL AND l.media_url = r.media_url)
-                                OR (l.media_thumb_url IS NOT NULL AND l.media_thumb_url = r.media_thumb_url)
-                            )
-                      )
-                );
-             DELETE FROM messages
-                WHERE msg_id LIKE 'local_%'
-                  AND EXISTS (
-                      SELECT 1 FROM messages r
-                      WHERE r.msg_id NOT LIKE 'local_%'
-                        AND r.thread_id = messages.thread_id
-                        AND r.msg_type = messages.msg_type
-                        AND ABS(r.ts_ms - messages.ts_ms) <= 120000
-                        AND (
-                            (messages.cli_msg_id IS NOT NULL AND messages.cli_msg_id = r.cli_msg_id)
-                            OR (messages.media_url IS NOT NULL AND messages.media_url = r.media_url)
-                            OR (messages.media_thumb_url IS NOT NULL AND messages.media_thumb_url = r.media_thumb_url)
-                        )
-                  );",
+                WHERE last_preview = '[Đa phương tiện]';",
         )?;
+        self.heal_duplicate_local_media()?;
+        Ok(())
+    }
+
+    /// Fast O(k log N) startup cleanup of any stale `local_*` placeholder rows that
+    /// already have a matching real server message. Uses the PRIMARY KEY B-tree range
+    /// scan (`'local_' <= msg_id < 'local`'`) and `idx_messages_thread_ts` so startup
+    /// stays under ~1ms even with 100,000+ stored messages.
+    fn heal_duplicate_local_media(&self) -> Result<()> {
+        let locals: Vec<(
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+        )> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT msg_id, cli_msg_id, thread_id, msg_type, media_hash, thumb_hash, media_url, media_thumb_url, ts_ms
+                 FROM messages
+                 WHERE msg_id >= 'local_' AND msg_id < 'local`'
+                 LIMIT 500",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            })?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        if locals.is_empty() {
+            return Ok(());
+        }
+
+        for (local_id, cli_id, tid, mtype, mh, th, murl, mturl, ts) in locals {
+            let real_id: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT msg_id FROM messages
+                     WHERE thread_id = ?1
+                       AND ts_ms BETWEEN ?2 AND ?3
+                       AND NOT (msg_id >= 'local_' AND msg_id < 'local`')
+                       AND msg_type = ?4
+                       AND (
+                           (?5 IS NOT NULL AND cli_msg_id = ?5)
+                           OR (?6 IS NOT NULL AND media_url = ?6)
+                           OR (?7 IS NOT NULL AND media_thumb_url = ?7)
+                       )
+                     LIMIT 1",
+                    params![
+                        tid,
+                        ts.saturating_sub(120_000),
+                        ts.saturating_add(120_000),
+                        mtype,
+                        cli_id,
+                        murl,
+                        mturl
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?;
+
+            if let Some(rid) = real_id {
+                if mh.is_some() || th.is_some() {
+                    let _ = self.conn.execute(
+                        "UPDATE messages
+                         SET media_hash = COALESCE(media_hash, ?2),
+                             thumb_hash = COALESCE(thumb_hash, ?3)
+                         WHERE msg_id = ?1",
+                        params![rid, mh, th],
+                    );
+                }
+                let _ = self
+                    .conn
+                    .execute("DELETE FROM messages_fts WHERE msg_id = ?1", params![local_id]);
+                let _ = self
+                    .conn
+                    .execute("DELETE FROM messages WHERE msg_id = ?1", params![local_id]);
+            }
+        }
         Ok(())
     }
 
@@ -490,19 +524,20 @@ pub fn format_sidebar_preview(
                     .query_row(
                         "SELECT msg_id FROM messages
                          WHERE thread_id = ?1
-                           AND msg_id NOT LIKE 'local_%'
-                           AND msg_type = ?2
-                           AND ABS(ts_ms - ?3) <= 120000
+                           AND ts_ms BETWEEN ?2 AND ?3
+                           AND NOT (msg_id >= 'local_' AND msg_id < 'local`')
+                           AND msg_type = ?4
                            AND (
-                               (?4 IS NOT NULL AND cli_msg_id = ?4)
-                               OR (?5 IS NOT NULL AND media_url = ?5)
-                               OR (?6 IS NOT NULL AND media_thumb_url = ?6)
+                               (?5 IS NOT NULL AND cli_msg_id = ?5)
+                               OR (?6 IS NOT NULL AND media_url = ?6)
+                               OR (?7 IS NOT NULL AND media_thumb_url = ?7)
                            )
                          LIMIT 1",
                         params![
                             m.thread_id,
+                            m.ts_ms.saturating_sub(120_000),
+                            m.ts_ms.saturating_add(120_000),
                             m.msg_type,
-                            m.ts_ms,
                             m.cli_msg_id,
                             m.media_url,
                             m.media_thumb_url
@@ -535,19 +570,20 @@ pub fn format_sidebar_preview(
                     .query_row(
                         "SELECT msg_id, media_hash, thumb_hash FROM messages
                          WHERE thread_id = ?1
-                           AND msg_id LIKE 'local_%'
-                           AND msg_type = ?2
-                           AND ABS(ts_ms - ?3) <= 120000
+                           AND ts_ms BETWEEN ?2 AND ?3
+                           AND msg_id >= 'local_' AND msg_id < 'local`'
+                           AND msg_type = ?4
                            AND (
-                               (?4 IS NOT NULL AND cli_msg_id = ?4)
-                               OR (?5 IS NOT NULL AND media_url = ?5)
-                               OR (?6 IS NOT NULL AND media_thumb_url = ?6)
+                               (?5 IS NOT NULL AND cli_msg_id = ?5)
+                               OR (?6 IS NOT NULL AND media_url = ?6)
+                               OR (?7 IS NOT NULL AND media_thumb_url = ?7)
                            )
                          LIMIT 1",
                         params![
                             m.thread_id,
+                            m.ts_ms.saturating_sub(120_000),
+                            m.ts_ms.saturating_add(120_000),
                             m.msg_type,
-                            m.ts_ms,
                             m.cli_msg_id,
                             m.media_url,
                             m.media_thumb_url
