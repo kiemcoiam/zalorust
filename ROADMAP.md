@@ -84,14 +84,11 @@
 ## 5. Prompt mẫu để copy sang chat mới làm tiếp
 
 ```text
-Đọc kỹ D:\app\zalorust\ROADMAP.md và D:\app\zalorust\Cargo.toml để nắm toàn bộ kiến trúc, lịch sử phiên bản và hiện trạng của **ZaloBT — Bảo Thuận** (đã phát hành tới `v0.3.2` trên https://github.com/kiemcoiam/zalorust, 6 crates, 67/67 unit tests pass, 0 warning, `zalo-ffi` sạch, dữ liệu live ~362.800+ tin nhắn / 1.136 bạn bè / 201 nhóm).
+Đọc kỹ D:\app\zalorust\ROADMAP.md và D:\app\zalorust\Cargo.toml để nắm toàn bộ kiến trúc, lịch sử phiên bản và hiện trạng của **ZaloBT — Bảo Thuận** (đã phát hành tới `v0.3.3` trên https://github.com/kiemcoiam/zalorust, 6 crates, 71/71 unit tests pass, 0 warning, `zalo-ffi` sạch, dữ liệu live ~362.800+ tin nhắn / 1.136 bạn bè / 201 nhóm).
 
 Giữ nguyên toàn bộ nguyên tắc kỹ thuật trong ROADMAP.md (ưu tiên siêu nhẹ máy 0% CPU idle, ít RAM, không phình ổ đĩa, an toàn tài khoản, tách lớp sạch cho `zalo-ffi`, không bao giờ xóa `messages.db`, giữ nguyên `default_data_dir` & `AppId`, mọi thay đổi đều 0 warning + 100% test pass + phát hành GitHub Release để Auto-Update).
 
-Mục tiêu phiên mới (ưu tiên ngay):
-1. **Gõ `@` để tag thành viên trong ô soạn tin (Mention Autocomplete + gửi chuẩn Zalo mention payload):** popup gợi ý `@All` + thành viên nhóm khi gõ `@`, chọn bằng `↑↓` + `Enter`/`Tab` hoặc click, gửi đúng mảng `mentions` (`pos`, `len`, `uid`, `type`) lên Zalo để phía iPhone/người nhận hiện tag & nhận thông báo nhắc tên thật.
-2. **Gõ `/` để chèn Tin nhắn mẫu / Gõ tắt nhanh (Quick Replies):** popup gợi ý khi gõ `/` đầu dòng (chọn bằng `↑↓` + `Enter`/`Tab`), kèm mục quản lý mẫu gõ tắt gọn nhẹ trong Cài đặt (`config.toml`).
-3. Kiểm tra nhanh nếu có phản hồi live từ bản `v0.3.2` (Danh bạ `show_rows`, `@tag` bấm mở chat, đồng bộ Đã đọc 2 chiều với iPhone).
+Phiên mới này mình muốn báo lỗi & tinh chỉnh sau khi dùng thực tế bản `v0.3.3` (`@` Mention Autocomplete + `/api/group/mention`, `/` Quick Replies trong Cài đặt, Tự mở khóa Kho E2EE bằng Windows DPAPI).
 
-Hãy xác nhận đã nắm đầy đủ hiện trạng và bắt đầu lên kế hoạch gọn hoặc triển khai luôn 2 tính năng `@` và `/` cho bản `v0.3.3` nhé!
+Hãy xác nhận đã nắm đầy đủ hiện trạng `v0.3.3` rồi chờ mình gửi chi tiết các lỗi gặp phải nhé!
 ```
