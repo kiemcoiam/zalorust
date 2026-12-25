@@ -387,6 +387,8 @@ pub struct ZaloApp {
     starred_messages: Vec<StarredMessageItem>,
     starred_ids: HashSet<String>,
     drafts: HashMap<String, String>,
+    pending_jump_thread: Option<String>,
+    pending_open_contact_search: Option<String>,
 }
 
 impl ZaloApp {
@@ -512,6 +514,8 @@ impl ZaloApp {
             starred_messages: Vec::new(),
             starred_ids: HashSet::new(),
             drafts: HashMap::new(),
+            pending_jump_thread: None,
+            pending_open_contact_search: None,
         }
     }
 
@@ -5676,11 +5680,12 @@ impl ZaloApp {
         link_color: Color32,
     ) {
         let has_urls = !extract_urls(text).is_empty();
+        let has_mentions = text.contains('@');
         let has_emojis = emoji::split_text_and_emojis(text)
             .iter()
             .any(|s| matches!(s, TextSegment::Emoji { .. }));
 
-        if !has_urls && !has_emojis {
+        if !has_urls && !has_emojis && !has_mentions {
             ui.add(
                 egui::Label::new(RichText::new(text).color(text_color))
                     .wrap()
@@ -5689,13 +5694,38 @@ impl ZaloApp {
             return;
         }
 
+        // Build lightweight lookup list ONLY when text actually contains `@`
+        let known_contacts: Vec<(String, String, String)> = if has_mentions {
+            let pool: &[ThreadRecord] = if !self.contacts.is_empty() {
+                &self.contacts
+            } else {
+                &self.threads
+            };
+            let mut list: Vec<(String, String, String)> = pool
+                .iter()
+                .filter(|t| !t.is_group && !t.name.trim().is_empty())
+                .map(|t| (t.id.clone(), t.name.clone(), fold_vietnamese(&t.name)))
+                .collect();
+            // Include own profile name too
+            let own_n = self.friendly_own_name().to_string();
+            if !own_n.is_empty() {
+                list.push((self.uid.clone(), own_n.clone(), fold_vietnamese(&own_n)));
+            }
+            // Longest name first so `@Nguyễn Văn An` matches before `@Nguyễn`
+            list.sort_by(|a, b| b.2.len().cmp(&a.2.len()));
+            list
+        } else {
+            Vec::new()
+        };
+
         for line in text.lines() {
             let segs = emoji::split_text_and_emojis(line);
             let line_has_urls = !extract_urls(line).is_empty();
+            let line_has_mentions = line.contains('@');
             let line_has_emojis = segs
                 .iter()
                 .any(|s| matches!(s, TextSegment::Emoji { .. }));
-            if !line_has_urls && !line_has_emojis {
+            if !line_has_urls && !line_has_emojis && !line_has_mentions {
                 ui.add(
                     egui::Label::new(RichText::new(line).color(text_color))
                         .wrap()
@@ -5716,23 +5746,84 @@ impl ZaloApp {
                             }
                         }
                         TextSegment::Text(chunk) => {
-                            if extract_urls(chunk).is_empty() {
-                                let t = chunk.trim();
-                                if !t.is_empty() {
-                                    ui.label(RichText::new(t).color(text_color));
-                                }
+                            let parts = if chunk.contains('@') {
+                                split_text_and_mentions(chunk, &known_contacts)
                             } else {
-                                for token in chunk.split_whitespace() {
-                                    if let Some(clean) = clean_http_url(token) {
-                                        if ui
-                                            .link(RichText::new(token).color(link_color).underline())
-                                            .on_hover_text(&clean)
-                                            .clicked()
-                                        {
-                                            ui.ctx().open_url(OpenUrl::new_tab(clean));
+                                vec![MentionPiece::Plain(chunk.to_string())]
+                            };
+                            for part in parts {
+                                match part {
+                                    MentionPiece::Mention {
+                                        display,
+                                        target_id,
+                                        is_all,
+                                    } => {
+                                        let hover_tip = if is_all {
+                                            "Nhắc tên tất cả thành viên trong nhóm".to_string()
+                                        } else if target_id.is_some() {
+                                            format!("Bấm để mở trò chuyện 1-1 với {}", display.trim_start_matches('@'))
+                                        } else {
+                                            format!("Bấm để tìm '{}' trong Danh bạ", display.trim_start_matches('@'))
+                                        };
+                                        let resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(&display)
+                                                        .strong()
+                                                        .color(link_color),
+                                                )
+                                                .sense(Sense::click()),
+                                            )
+                                            .on_hover_cursor(if is_all {
+                                                CursorIcon::Default
+                                            } else {
+                                                CursorIcon::PointingHand
+                                            })
+                                            .on_hover_text(hover_tip);
+                                        if resp.hovered() && !is_all {
+                                            let y = resp.rect.max.y;
+                                            ui.painter().line_segment(
+                                                [Pos2::new(resp.rect.min.x, y), Pos2::new(resp.rect.max.x, y)],
+                                                Stroke::new(1.2_f32, link_color),
+                                            );
                                         }
-                                    } else {
-                                        ui.label(RichText::new(token).color(text_color));
+                                        if resp.clicked() && !is_all {
+                                            if let Some(uid) = target_id {
+                                                if uid != self.uid {
+                                                    self.pending_jump_thread = Some(uid);
+                                                }
+                                            } else {
+                                                self.pending_open_contact_search = Some(
+                                                    display.trim_start_matches('@').trim().to_string(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    MentionPiece::Plain(plain) => {
+                                        if extract_urls(&plain).is_empty() {
+                                            let t = plain.trim();
+                                            if !t.is_empty() {
+                                                ui.label(RichText::new(t).color(text_color));
+                                            }
+                                        } else {
+                                            for token in plain.split_whitespace() {
+                                                if let Some(clean) = clean_http_url(token) {
+                                                    if ui
+                                                        .link(
+                                                            RichText::new(token)
+                                                                .color(link_color)
+                                                                .underline(),
+                                                        )
+                                                        .on_hover_text(&clean)
+                                                        .clicked()
+                                                    {
+                                                        ui.ctx().open_url(OpenUrl::new_tab(clean));
+                                                    }
+                                                } else {
+                                                    ui.label(RichText::new(token).color(text_color));
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -8503,338 +8594,358 @@ impl ZaloApp {
                 let folded_q = fold_vietnamese(self.contacts_search.trim());
                 let today = Local::now().date_naive();
 
-                egui::ScrollArea::vertical()
-                    .id_salt("contacts_list_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let pad = 22.0;
-                        let max_w = (ui.available_width() - pad * 2.0).clamp(520.0, 960.0);
-                        ui.vertical_centered(|ui| {
-                            ui.set_width(max_w);
-                            ui.add_space(14.0);
+                enum ContactRow<'a> {
+                    Header(String),
+                    Friend(&'a ThreadRecord),
+                    Group(&'a ThreadRecord),
+                    Birthday(i64, &'a ThreadRecord),
+                }
 
-                            match self.contacts_subtab {
-                                ContactsSubTab::Friends => {
-                                    let mut list: Vec<&ThreadRecord> = source
-                                        .iter()
-                                        .filter(|t| !t.is_group && t.id != my_docs_id)
-                                        .filter(|t| {
-                                            folded_q.is_empty()
-                                                || fold_vietnamese(&t.name).contains(&folded_q)
-                                                || t.id.contains(&folded_q)
-                                        })
-                                        .collect();
-                                    list.sort_by(|a, b| {
-                                        fold_vietnamese(&a.name).cmp(&fold_vietnamese(&b.name))
-                                    });
+                let mut rows: Vec<ContactRow<'_>> = Vec::new();
+                match self.contacts_subtab {
+                    ContactsSubTab::Friends => {
+                        let mut list: Vec<&ThreadRecord> = source
+                            .iter()
+                            .filter(|t| !t.is_group && t.id != my_docs_id)
+                            .filter(|t| {
+                                folded_q.is_empty()
+                                    || fold_vietnamese(&t.name).contains(&folded_q)
+                                    || t.id.contains(&folded_q)
+                            })
+                            .collect();
+                        list.sort_by(|a, b| {
+                            fold_vietnamese(&a.name).cmp(&fold_vietnamese(&b.name))
+                        });
+                        let mut cur_letter = String::new();
+                        for t in list {
+                            let first_ch = fold_vietnamese(&t.name)
+                                .chars()
+                                .find(|c| c.is_alphanumeric())
+                                .map(|c| c.to_ascii_uppercase().to_string())
+                                .unwrap_or_else(|| "#".into());
+                            if first_ch != cur_letter {
+                                cur_letter = first_ch.clone();
+                                rows.push(ContactRow::Header(first_ch));
+                            }
+                            rows.push(ContactRow::Friend(t));
+                        }
+                    }
+                    ContactsSubTab::Groups => {
+                        let mut list: Vec<&ThreadRecord> = source
+                            .iter()
+                            .filter(|t| t.is_group)
+                            .filter(|t| {
+                                folded_q.is_empty() || fold_vietnamese(&t.name).contains(&folded_q)
+                            })
+                            .collect();
+                        list.sort_by(|a, b| {
+                            b.last_ts_ms.cmp(&a.last_ts_ms).then_with(|| {
+                                fold_vietnamese(&a.name).cmp(&fold_vietnamese(&b.name))
+                            })
+                        });
+                        for t in list {
+                            rows.push(ContactRow::Group(t));
+                        }
+                    }
+                    ContactsSubTab::Birthdays => {
+                        let mut bdays: Vec<(i64, &ThreadRecord)> = source
+                            .iter()
+                            .filter(|t| !t.is_group && !t.dob_md.is_empty())
+                            .filter(|t| {
+                                folded_q.is_empty()
+                                    || fold_vietnamese(&t.name).contains(&folded_q)
+                                    || t.dob_md.contains(&folded_q)
+                            })
+                            .map(|t| (days_until_birthday_md(&t.dob_md, today), t))
+                            .collect();
+                        bdays.sort_by(|a, b| {
+                            a.0.cmp(&b.0).then_with(|| {
+                                fold_vietnamese(&a.1.name).cmp(&fold_vietnamese(&b.1.name))
+                            })
+                        });
+                        for (days_left, t) in bdays {
+                            rows.push(ContactRow::Birthday(days_left, t));
+                        }
+                    }
+                }
 
-                                    if list.is_empty() {
-                                        ui.add_space(40.0);
-                                        ui.label(
-                                            RichText::new("Không tìm thấy bạn bè nào phù hợp.")
-                                                .color(p.text_muted),
+                if rows.is_empty() {
+                    ui.add_space(48.0);
+                    ui.vertical_centered(|ui| {
+                        let empty_msg = match self.contacts_subtab {
+                            ContactsSubTab::Friends => "Không tìm thấy bạn bè nào phù hợp.",
+                            ContactsSubTab::Groups => "Không tìm thấy nhóm nào phù hợp.",
+                            ContactsSubTab::Birthdays => {
+                                "Chưa có dữ liệu ngày sinh — bấm '↻ Đồng bộ danh bạ & Avatar' để nạp từ Zalo."
+                            }
+                        };
+                        ui.label(RichText::new(empty_msg).color(p.text_muted));
+                    });
+                } else {
+                    let row_h = 54.0;
+                    egui::ScrollArea::vertical()
+                        .id_salt(("contacts_list_scroll", self.contacts_subtab as u8))
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row_h, rows.len(), |ui, row_range| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let avail_w = ui.available_width();
+                            let card_w = (avail_w - 40.0).clamp(480.0, 960.0).min(avail_w - 12.0);
+
+                            for idx in row_range {
+                                let (full_r, _) = ui.allocate_exact_size(
+                                    Vec2::new(avail_w, row_h),
+                                    Sense::hover(),
+                                );
+                                let r = Rect::from_center_size(
+                                    full_r.center(),
+                                    Vec2::new(card_w, row_h - 4.0),
+                                );
+
+                                match &rows[idx] {
+                                    ContactRow::Header(letter) => {
+                                        let pill = Rect::from_min_size(
+                                            Pos2::new(r.min.x + 8.0, r.min.y + 16.0),
+                                            Vec2::new(28.0, 22.0),
                                         );
-                                    } else {
-                                        let mut cur_letter = String::new();
-                                        for t in list {
-                                            let first_ch = fold_vietnamese(&t.name)
-                                                .chars()
-                                                .find(|c| c.is_alphanumeric())
-                                                .map(|c| c.to_ascii_uppercase().to_string())
-                                                .unwrap_or_else(|| "#".into());
-                                            if first_ch != cur_letter {
-                                                cur_letter = first_ch.clone();
-                                                ui.add_space(6.0);
-                                                ui.with_layout(
-                                                    Layout::left_to_right(Align::Center),
-                                                    |ui| {
-                                                        ui.label(
-                                                            RichText::new(&cur_letter)
-                                                                .size(13.0)
-                                                                .strong()
-                                                                .color(p.accent),
-                                                        );
-                                                    },
-                                                );
-                                                ui.separator();
-                                            }
-                                            let (r, resp) = ui.allocate_exact_size(
-                                                Vec2::new(ui.available_width(), 52.0),
-                                                Sense::click(),
-                                            );
-                                            if ui.is_rect_visible(r) {
-                                                if let Some(ref url) = t.avatar {
-                                                    avatar_reqs.push((t.id.clone(), url.clone()));
-                                                }
-                                            }
-                                            if resp.hovered() {
-                                                ui.painter().rect_filled(
-                                                    r,
-                                                    CornerRadius::same(10),
-                                                    p.sidebar_hover,
-                                                );
-                                            }
-                                            let ava_c = Pos2::new(r.min.x + 26.0, r.center().y);
-                                            theme::draw_avatar(
-                                                ui,
-                                                ava_c,
-                                                18.0,
-                                                &t.id,
-                                                &t.name,
-                                                false,
-                                                self.avatars.peek(&t.id),
-                                                p.chat_bg,
-                                            );
-                                            paint_text_with_twemoji(
-                                                ui.painter(),
-                                                Pos2::new(r.min.x + 56.0, r.min.y + 9.0),
-                                                &truncate_chars(&t.name, 42),
-                                                14.0,
-                                                p.text_primary,
-                                                r.max.x - 140.0,
-                                                &self.emoji_textures,
-                                                &mut emoji_reqs,
-                                            );
-                                            let sub = if !t.dob_md.is_empty() {
-                                                format!("🎂 Sinh nhật: {}", t.dob_md)
-                                            } else if t.last_ts_ms > 0 {
-                                                format!(
-                                                    "Tin cuối: {}",
-                                                    format_thread_time(t.last_ts_ms)
-                                                )
-                                            } else {
-                                                "Bạn bè trên Zalo".into()
-                                            };
-                                            ui.painter().text(
-                                                Pos2::new(r.min.x + 56.0, r.min.y + 29.0),
-                                                Align2::LEFT_TOP,
-                                                sub,
-                                                egui::FontId::proportional(11.5),
-                                                p.text_muted,
-                                            );
-                                            ui.painter().text(
-                                                Pos2::new(r.max.x - 14.0, r.center().y),
-                                                Align2::RIGHT_CENTER,
-                                                "💬 Nhắn tin →",
-                                                egui::FontId::proportional(12.0),
-                                                if resp.hovered() {
-                                                    p.accent
-                                                } else {
-                                                    p.text_secondary
-                                                },
-                                            );
-                                            if resp
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                jump_thread = Some(t.id.clone());
-                                            }
-                                        }
-                                    }
-                                }
-                                ContactsSubTab::Groups => {
-                                    let mut list: Vec<&ThreadRecord> = source
-                                        .iter()
-                                        .filter(|t| t.is_group)
-                                        .filter(|t| {
-                                            folded_q.is_empty()
-                                                || fold_vietnamese(&t.name).contains(&folded_q)
-                                        })
-                                        .collect();
-                                    list.sort_by(|a, b| {
-                                        b.last_ts_ms
-                                            .cmp(&a.last_ts_ms)
-                                            .then_with(|| {
-                                                fold_vietnamese(&a.name)
-                                                    .cmp(&fold_vietnamese(&b.name))
-                                            })
-                                    });
-                                    if list.is_empty() {
-                                        ui.add_space(40.0);
-                                        ui.label(
-                                            RichText::new("Không tìm thấy nhóm nào phù hợp.")
-                                                .color(p.text_muted),
+                                        ui.painter().rect_filled(
+                                            pill,
+                                            CornerRadius::same(6),
+                                            p.accent.gamma_multiply(0.16),
                                         );
-                                    } else {
-                                        for t in list {
-                                            let (r, resp) = ui.allocate_exact_size(
-                                                Vec2::new(ui.available_width(), 54.0),
-                                                Sense::click(),
-                                            );
-                                            if ui.is_rect_visible(r) {
-                                                if let Some(ref url) = t.avatar {
-                                                    avatar_reqs.push((t.id.clone(), url.clone()));
-                                                }
-                                            }
-                                            if resp.hovered() {
-                                                ui.painter().rect_filled(
-                                                    r,
-                                                    CornerRadius::same(10),
-                                                    p.sidebar_hover,
-                                                );
-                                            }
-                                            let ava_c = Pos2::new(r.min.x + 26.0, r.center().y);
-                                            theme::draw_avatar(
-                                                ui,
-                                                ava_c,
-                                                18.5,
-                                                &t.id,
-                                                &t.name,
-                                                true,
-                                                self.avatars.peek(&t.id),
-                                                p.chat_bg,
-                                            );
-                                            paint_text_with_twemoji(
-                                                ui.painter(),
-                                                Pos2::new(r.min.x + 56.0, r.min.y + 9.0),
-                                                &truncate_chars(&t.name, 46),
-                                                14.0,
-                                                p.text_primary,
-                                                r.max.x - 130.0,
-                                                &self.emoji_textures,
-                                                &mut emoji_reqs,
-                                            );
-                                            let prev = clean_preview_text(&t.last_preview, true);
-                                            let sub = if prev.is_empty() {
-                                                "Nhóm trò chuyện".into()
-                                            } else {
-                                                truncate_chars(&prev, 56)
-                                            };
-                                            ui.painter().text(
-                                                Pos2::new(r.min.x + 56.0, r.min.y + 30.0),
-                                                Align2::LEFT_TOP,
-                                                sub,
-                                                egui::FontId::proportional(11.5),
-                                                p.text_muted,
-                                            );
-                                            ui.painter().text(
-                                                Pos2::new(r.max.x - 14.0, r.center().y),
-                                                Align2::RIGHT_CENTER,
-                                                "💬 Mở nhóm →",
-                                                egui::FontId::proportional(12.0),
-                                                if resp.hovered() {
-                                                    p.accent
-                                                } else {
-                                                    p.text_secondary
-                                                },
-                                            );
-                                            if resp
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                jump_thread = Some(t.id.clone());
-                                            }
-                                        }
+                                        ui.painter().text(
+                                            pill.center(),
+                                            Align2::CENTER_CENTER,
+                                            letter,
+                                            egui::FontId::proportional(13.0),
+                                            p.accent,
+                                        );
+                                        ui.painter().line_segment(
+                                            [
+                                                Pos2::new(pill.max.x + 10.0, pill.center().y),
+                                                Pos2::new(r.max.x - 8.0, pill.center().y),
+                                            ],
+                                            Stroke::new(1.0_f32, p.border),
+                                        );
                                     }
-                                }
-                                ContactsSubTab::Birthdays => {
-                                    let mut bdays: Vec<(i64, &ThreadRecord)> = source
-                                        .iter()
-                                        .filter(|t| !t.is_group && !t.dob_md.is_empty())
-                                        .filter(|t| {
-                                            folded_q.is_empty()
-                                                || fold_vietnamese(&t.name).contains(&folded_q)
-                                                || t.dob_md.contains(&folded_q)
-                                        })
-                                        .map(|t| (days_until_birthday_md(&t.dob_md, today), t))
-                                        .collect();
-                                    bdays.sort_by(|a, b| {
-                                        a.0.cmp(&b.0).then_with(|| {
-                                            fold_vietnamese(&a.1.name)
-                                                .cmp(&fold_vietnamese(&b.1.name))
-                                        })
-                                    });
-                                    if bdays.is_empty() {
-                                        ui.add_space(40.0);
-                                        ui.label(
-                                            RichText::new(
-                                                "Chưa có dữ liệu ngày sinh — bấm '↻ Đồng bộ danh bạ & Avatar' để nạp từ Zalo.",
+                                    ContactRow::Friend(t) => {
+                                        if let Some(ref url) = t.avatar {
+                                            avatar_reqs.push((t.id.clone(), url.clone()));
+                                        }
+                                        let resp = ui.interact(
+                                            r,
+                                            ui.id().with(("ct_friend", &t.id)),
+                                            Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                r,
+                                                CornerRadius::same(10),
+                                                p.sidebar_hover,
+                                            );
+                                        }
+                                        let ava_c = Pos2::new(r.min.x + 26.0, r.center().y);
+                                        theme::draw_avatar(
+                                            ui,
+                                            ava_c,
+                                            18.0,
+                                            &t.id,
+                                            &t.name,
+                                            false,
+                                            self.avatars.peek(&t.id),
+                                            p.chat_bg,
+                                        );
+                                        paint_text_with_twemoji(
+                                            ui.painter(),
+                                            Pos2::new(r.min.x + 56.0, r.min.y + 8.0),
+                                            &truncate_chars(&t.name, 44),
+                                            14.0,
+                                            p.text_primary,
+                                            r.max.x - 140.0,
+                                            &self.emoji_textures,
+                                            &mut emoji_reqs,
+                                        );
+                                        let sub = if !t.dob_md.is_empty() {
+                                            format!("🎂 Sinh nhật: {}", t.dob_md)
+                                        } else if t.last_ts_ms > 0 {
+                                            format!(
+                                                "Tin cuối: {}",
+                                                format_thread_time(t.last_ts_ms)
                                             )
-                                            .color(p.text_muted),
+                                        } else {
+                                            "Bạn bè trên Zalo".into()
+                                        };
+                                        ui.painter().text(
+                                            Pos2::new(r.min.x + 56.0, r.min.y + 28.0),
+                                            Align2::LEFT_TOP,
+                                            sub,
+                                            egui::FontId::proportional(11.5),
+                                            p.text_muted,
                                         );
-                                    } else {
-                                        for (days_left, t) in bdays {
-                                            let (r, resp) = ui.allocate_exact_size(
-                                                Vec2::new(ui.available_width(), 52.0),
-                                                Sense::click(),
-                                            );
-                                            if ui.is_rect_visible(r) {
-                                                if let Some(ref url) = t.avatar {
-                                                    avatar_reqs.push((t.id.clone(), url.clone()));
-                                                }
-                                            }
+                                        ui.painter().text(
+                                            Pos2::new(r.max.x - 14.0, r.center().y),
+                                            Align2::RIGHT_CENTER,
+                                            "💬 Nhắn tin →",
+                                            egui::FontId::proportional(12.0),
                                             if resp.hovered() {
-                                                ui.painter().rect_filled(
-                                                    r,
-                                                    CornerRadius::same(10),
-                                                    p.sidebar_hover,
-                                                );
-                                            }
-                                            let ava_c = Pos2::new(r.min.x + 26.0, r.center().y);
-                                            theme::draw_avatar(
-                                                ui,
-                                                ava_c,
-                                                18.0,
-                                                &t.id,
-                                                &t.name,
-                                                false,
-                                                self.avatars.peek(&t.id),
-                                                p.chat_bg,
-                                            );
-                                            paint_text_with_twemoji(
-                                                ui.painter(),
-                                                Pos2::new(r.min.x + 56.0, r.min.y + 9.0),
-                                                &truncate_chars(&t.name, 42),
-                                                14.0,
-                                                p.text_primary,
-                                                r.max.x - 170.0,
-                                                &self.emoji_textures,
-                                                &mut emoji_reqs,
-                                            );
-                                            let (when_txt, when_col) = if days_left == 0 {
-                                                ("🎂 Hôm nay!".into(), Color32::from_rgb(236, 72, 153))
-                                            } else if days_left <= 7 {
-                                                (
-                                                    format!("🎉 Còn {days_left} ngày ({})", t.dob_md),
-                                                    p.warn_amber,
-                                                )
+                                                p.accent
                                             } else {
-                                                (
-                                                    format!("📅 {} (còn {days_left} ngày)", t.dob_md),
-                                                    p.text_muted,
-                                                )
-                                            };
-                                            ui.painter().text(
-                                                Pos2::new(r.min.x + 56.0, r.min.y + 29.0),
-                                                Align2::LEFT_TOP,
-                                                when_txt,
-                                                egui::FontId::proportional(11.5),
-                                                when_col,
+                                                p.text_secondary
+                                            },
+                                        );
+                                        if resp
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            jump_thread = Some(t.id.clone());
+                                        }
+                                    }
+                                    ContactRow::Group(t) => {
+                                        if let Some(ref url) = t.avatar {
+                                            avatar_reqs.push((t.id.clone(), url.clone()));
+                                        }
+                                        let resp = ui.interact(
+                                            r,
+                                            ui.id().with(("ct_group", &t.id)),
+                                            Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                r,
+                                                CornerRadius::same(10),
+                                                p.sidebar_hover,
                                             );
-                                            ui.painter().text(
-                                                Pos2::new(r.max.x - 14.0, r.center().y),
-                                                Align2::RIGHT_CENTER,
-                                                "🎁 Gửi lời chúc →",
-                                                egui::FontId::proportional(12.0),
-                                                if resp.hovered() {
-                                                    p.accent
-                                                } else {
-                                                    p.text_secondary
-                                                },
+                                        }
+                                        let ava_c = Pos2::new(r.min.x + 26.0, r.center().y);
+                                        theme::draw_avatar(
+                                            ui,
+                                            ava_c,
+                                            18.5,
+                                            &t.id,
+                                            &t.name,
+                                            true,
+                                            self.avatars.peek(&t.id),
+                                            p.chat_bg,
+                                        );
+                                        paint_text_with_twemoji(
+                                            ui.painter(),
+                                            Pos2::new(r.min.x + 56.0, r.min.y + 8.0),
+                                            &truncate_chars(&t.name, 46),
+                                            14.0,
+                                            p.text_primary,
+                                            r.max.x - 130.0,
+                                            &self.emoji_textures,
+                                            &mut emoji_reqs,
+                                        );
+                                        let prev = clean_preview_text(&t.last_preview, true);
+                                        let sub = if prev.is_empty() {
+                                            "Nhóm trò chuyện".into()
+                                        } else {
+                                            truncate_chars(&prev, 56)
+                                        };
+                                        ui.painter().text(
+                                            Pos2::new(r.min.x + 56.0, r.min.y + 28.0),
+                                            Align2::LEFT_TOP,
+                                            sub,
+                                            egui::FontId::proportional(11.5),
+                                            p.text_muted,
+                                        );
+                                        ui.painter().text(
+                                            Pos2::new(r.max.x - 14.0, r.center().y),
+                                            Align2::RIGHT_CENTER,
+                                            "💬 Mở nhóm →",
+                                            egui::FontId::proportional(12.0),
+                                            if resp.hovered() {
+                                                p.accent
+                                            } else {
+                                                p.text_secondary
+                                            },
+                                        );
+                                        if resp
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            jump_thread = Some(t.id.clone());
+                                        }
+                                    }
+                                    ContactRow::Birthday(days_left, t) => {
+                                        if let Some(ref url) = t.avatar {
+                                            avatar_reqs.push((t.id.clone(), url.clone()));
+                                        }
+                                        let resp = ui.interact(
+                                            r,
+                                            ui.id().with(("ct_bday", &t.id)),
+                                            Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                r,
+                                                CornerRadius::same(10),
+                                                p.sidebar_hover,
                                             );
-                                            if resp
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                jump_thread = Some(t.id.clone());
-                                            }
+                                        }
+                                        let ava_c = Pos2::new(r.min.x + 26.0, r.center().y);
+                                        theme::draw_avatar(
+                                            ui,
+                                            ava_c,
+                                            18.0,
+                                            &t.id,
+                                            &t.name,
+                                            false,
+                                            self.avatars.peek(&t.id),
+                                            p.chat_bg,
+                                        );
+                                        paint_text_with_twemoji(
+                                            ui.painter(),
+                                            Pos2::new(r.min.x + 56.0, r.min.y + 8.0),
+                                            &truncate_chars(&t.name, 44),
+                                            14.0,
+                                            p.text_primary,
+                                            r.max.x - 170.0,
+                                            &self.emoji_textures,
+                                            &mut emoji_reqs,
+                                        );
+                                        let (when_txt, when_col) = if *days_left == 0 {
+                                            ("🎂 Hôm nay!".into(), Color32::from_rgb(236, 72, 153))
+                                        } else if *days_left <= 7 {
+                                            (
+                                                format!("🎉 Còn {days_left} ngày ({})", t.dob_md),
+                                                p.warn_amber,
+                                            )
+                                        } else {
+                                            (
+                                                format!("📅 {} (còn {days_left} ngày)", t.dob_md),
+                                                p.text_muted,
+                                            )
+                                        };
+                                        ui.painter().text(
+                                            Pos2::new(r.min.x + 56.0, r.min.y + 28.0),
+                                            Align2::LEFT_TOP,
+                                            when_txt,
+                                            egui::FontId::proportional(11.5),
+                                            when_col,
+                                        );
+                                        ui.painter().text(
+                                            Pos2::new(r.max.x - 14.0, r.center().y),
+                                            Align2::RIGHT_CENTER,
+                                            "🎁 Gửi lời chúc →",
+                                            egui::FontId::proportional(12.0),
+                                            if resp.hovered() {
+                                                p.accent
+                                            } else {
+                                                p.text_secondary
+                                            },
+                                        );
+                                        if resp
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            jump_thread = Some(t.id.clone());
                                         }
                                     }
                                 }
                             }
-                            ui.add_space(20.0);
                         });
-                    });
+                }
             });
 
         for (id, url) in avatar_reqs {
@@ -9280,6 +9391,16 @@ impl eframe::App for ZaloApp {
             ActiveTab::VaultSettings => self.render_vault_settings_view(ctx),
         }
         self.render_quick_switcher_modal(ctx);
+
+        // Flush deferred @mention clicks (jump to 1-1 chat or open Contacts search)
+        if let Some(uid) = self.pending_jump_thread.take() {
+            self.tab = ActiveTab::Chat;
+            self.select_thread(uid);
+        } else if let Some(query) = self.pending_open_contact_search.take() {
+            self.contacts_subtab = ContactsSubTab::Friends;
+            self.contacts_search = query;
+            self.open_contacts();
+        }
     }
 }
 
@@ -9521,6 +9642,175 @@ fn paint_text_with_twemoji(
             }
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MentionPiece {
+    Plain(String),
+    Mention {
+        display: String,
+        target_id: Option<String>,
+        is_all: bool,
+    },
+}
+
+/// Split a text chunk into plain segments and clickable `@mention` tags.
+/// Ignores email addresses (e.g. `user@domain.com`), matches `@All` / `@Tất cả`,
+/// matches multi-word contact names from `known_contacts` (`(uid, name, folded_name)`),
+/// and falls back cleanly to single/two-word capitalized `@Tag` tokens.
+fn split_text_and_mentions(
+    input: &str,
+    known_contacts: &[(String, String, String)],
+) -> Vec<MentionPiece> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel_at) = input[cursor..].find('@') {
+        let at_idx = cursor + rel_at;
+        // Skip email addresses: char immediately before `@` must be start-of-string or non-alphanumeric
+        let preceded_by_word = input[..at_idx]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '.' || c == '_' || c == '-');
+        if preceded_by_word {
+            let next_start = at_idx + 1;
+            if let Some(MentionPiece::Plain(ref mut prev)) = out.last_mut() {
+                prev.push_str(&input[cursor..next_start]);
+            } else {
+                out.push(MentionPiece::Plain(input[cursor..next_start].to_string()));
+            }
+            cursor = next_start;
+            continue;
+        }
+
+        let after_at = &input[at_idx + 1..];
+        if after_at.is_empty() || after_at.starts_with(char::is_whitespace) {
+            let next_start = at_idx + 1;
+            if let Some(MentionPiece::Plain(ref mut prev)) = out.last_mut() {
+                prev.push_str(&input[cursor..next_start]);
+            } else {
+                out.push(MentionPiece::Plain(input[cursor..next_start].to_string()));
+            }
+            cursor = next_start;
+            continue;
+        }
+
+        if at_idx > cursor {
+            if let Some(MentionPiece::Plain(ref mut prev)) = out.last_mut() {
+                prev.push_str(&input[cursor..at_idx]);
+            } else {
+                out.push(MentionPiece::Plain(input[cursor..at_idx].to_string()));
+            }
+        }
+
+        // Helper: check if `rest` starts with `candidate_folded` (accent/case insensitive) at a word boundary
+        let match_prefix_len = |rest: &str, target_folded: &str| -> Option<usize> {
+            if target_folded.is_empty() {
+                return None;
+            }
+            // Walk character-by-character building folded prefix until length matches
+            let mut acc_folded = String::new();
+            for (b_idx, ch) in rest.char_indices() {
+                acc_folded.push_str(&fold_vietnamese(&ch.to_string()));
+                if acc_folded.len() == target_folded.len() {
+                    if acc_folded == target_folded {
+                        let end_b = b_idx + ch.len_utf8();
+                        let boundary_ok = rest[end_b..]
+                            .chars()
+                            .next()
+                            .map(|n| !n.is_alphanumeric())
+                            .unwrap_or(true);
+                        if boundary_ok {
+                            return Some(end_b);
+                        }
+                    }
+                    return None;
+                } else if acc_folded.len() > target_folded.len()
+                    || !target_folded.starts_with(&acc_folded)
+                {
+                    return None;
+                }
+            }
+            None
+        };
+
+        // 1. Check `@All` / `@Tất cả` / `@Mọi người`
+        let mut matched: Option<(usize, Option<String>, bool)> = None;
+        for all_kw in ["moi nguoi", "tat ca", "all"] {
+            if let Some(end_b) = match_prefix_len(after_at, all_kw) {
+                matched = Some((end_b, None, true));
+                break;
+            }
+        }
+
+        // 2. Check known contacts (sorted longest first so multi-word Vietnamese names match cleanly)
+        if matched.is_none() {
+            for (uid, _name, folded) in known_contacts {
+                if folded.len() < 2 {
+                    continue;
+                }
+                if let Some(end_b) = match_prefix_len(after_at, folded) {
+                    matched = Some((end_b, Some(uid.clone()), false));
+                    break;
+                }
+            }
+        }
+
+        // 3. Fallback: capture `@Word` (or `@Word1 Word2` if Word2 starts with uppercase, typical VN name)
+        let (end_b, target_id, is_all) = if let Some(m) = matched {
+            m
+        } else {
+            let mut end_first = 0usize;
+            for (b_idx, ch) in after_at.char_indices() {
+                if ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
+                    end_first = b_idx + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let mut final_end = end_first;
+            // Optionally include a 2nd capitalized word (e.g. `@Minh Anh`)
+            if after_at[end_first..].starts_with(' ') {
+                let rem = &after_at[end_first + 1..];
+                if rem.chars().next().is_some_and(|c| c.is_uppercase()) {
+                    let mut end_second = 0usize;
+                    for (b_idx, ch) in rem.char_indices() {
+                        if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+                            end_second = b_idx + ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if end_second > 0 {
+                        final_end = end_first + 1 + end_second;
+                    }
+                }
+            }
+            (final_end, None, false)
+        };
+
+        if end_b == 0 {
+            out.push(MentionPiece::Plain("@".into()));
+            cursor = at_idx + 1;
+        } else {
+            let disp = input[at_idx..at_idx + 1 + end_b].to_string();
+            out.push(MentionPiece::Mention {
+                display: disp,
+                target_id,
+                is_all,
+            });
+            cursor = at_idx + 1 + end_b;
+        }
+    }
+
+    if cursor < input.len() {
+        if let Some(MentionPiece::Plain(ref mut prev)) = out.last_mut() {
+            prev.push_str(&input[cursor..]);
+        } else {
+            out.push(MentionPiece::Plain(input[cursor..].to_string()));
+        }
+    }
+    out
 }
 
 fn days_until_birthday_md(dob_md: &str, today: chrono::NaiveDate) -> i64 {
@@ -10098,4 +10388,41 @@ fn read_clipboard_file_paths() -> Vec<PathBuf> {
 #[cfg(not(windows))]
 fn read_clipboard_file_paths() -> Vec<PathBuf> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::*;
+
+    #[test]
+    fn splits_mentions_with_multword_vietnamese_names_and_ignores_emails() {
+        let contacts = vec![
+            ("u1".into(), "Bảo Thuận".into(), fold_vietnamese("Bảo Thuận")),
+            ("u2".into(), "Lan".into(), fold_vietnamese("Lan")),
+        ];
+        let pieces = split_text_and_mentions(
+            "Chào @Bảo Thuận và @All gửi về test@gmail.com nhé @Lan!",
+            &contacts,
+        );
+        assert!(pieces.iter().any(|p| matches!(
+            p,
+            MentionPiece::Mention { display, target_id: Some(id), is_all: false }
+            if display == "@Bảo Thuận" && id == "u1"
+        )));
+        assert!(pieces.iter().any(|p| matches!(
+            p,
+            MentionPiece::Mention { display, target_id: None, is_all: true }
+            if display == "@All"
+        )));
+        assert!(pieces.iter().any(|p| matches!(
+            p,
+            MentionPiece::Mention { display, target_id: Some(id), is_all: false }
+            if display == "@Lan" && id == "u2"
+        )));
+        // Email address must stay Plain, never parsed as a Mention
+        assert!(pieces.iter().any(|p| matches!(
+            p,
+            MentionPiece::Plain(s) if s.contains("test@gmail.com")
+        )));
+    }
 }
