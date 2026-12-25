@@ -150,7 +150,65 @@ impl MessageStore {
                 WHERE msg_type = 'group.poll' AND content = '[Đa phương tiện]';
              UPDATE threads
                 SET last_preview = '📊 [Bình chọn nhóm]'
-                WHERE last_preview = '[Đa phương tiện]';",
+                WHERE last_preview = '[Đa phương tiện]';
+             -- Heal previously duplicated local_img_*/local_file_* rows that already have a real server echo
+             UPDATE messages
+                SET media_hash = COALESCE(media_hash, (
+                        SELECT l.media_hash FROM messages l
+                        WHERE l.msg_id LIKE 'local_%'
+                          AND l.thread_id = messages.thread_id
+                          AND l.msg_type = messages.msg_type
+                          AND ABS(l.ts_ms - messages.ts_ms) <= 120000
+                          AND (
+                              (l.media_url IS NOT NULL AND l.media_url = messages.media_url)
+                              OR (l.media_thumb_url IS NOT NULL AND l.media_thumb_url = messages.media_thumb_url)
+                          )
+                        LIMIT 1
+                    )),
+                    thumb_hash = COALESCE(thumb_hash, (
+                        SELECT l.thumb_hash FROM messages l
+                        WHERE l.msg_id LIKE 'local_%'
+                          AND l.thread_id = messages.thread_id
+                          AND l.msg_type = messages.msg_type
+                          AND ABS(l.ts_ms - messages.ts_ms) <= 120000
+                          AND (
+                              (l.media_url IS NOT NULL AND l.media_url = messages.media_url)
+                              OR (l.media_thumb_url IS NOT NULL AND l.media_thumb_url = messages.media_thumb_url)
+                          )
+                        LIMIT 1
+                    ))
+                WHERE msg_id NOT LIKE 'local_%' AND is_self = 1;
+             DELETE FROM messages_fts
+                WHERE msg_id IN (
+                    SELECT l.msg_id FROM messages l
+                    WHERE l.msg_id LIKE 'local_%'
+                      AND EXISTS (
+                          SELECT 1 FROM messages r
+                          WHERE r.msg_id NOT LIKE 'local_%'
+                            AND r.thread_id = l.thread_id
+                            AND r.msg_type = l.msg_type
+                            AND ABS(r.ts_ms - l.ts_ms) <= 120000
+                            AND (
+                                (l.cli_msg_id IS NOT NULL AND l.cli_msg_id = r.cli_msg_id)
+                                OR (l.media_url IS NOT NULL AND l.media_url = r.media_url)
+                                OR (l.media_thumb_url IS NOT NULL AND l.media_thumb_url = r.media_thumb_url)
+                            )
+                      )
+                );
+             DELETE FROM messages
+                WHERE msg_id LIKE 'local_%'
+                  AND EXISTS (
+                      SELECT 1 FROM messages r
+                      WHERE r.msg_id NOT LIKE 'local_%'
+                        AND r.thread_id = messages.thread_id
+                        AND r.msg_type = messages.msg_type
+                        AND ABS(r.ts_ms - messages.ts_ms) <= 120000
+                        AND (
+                            (messages.cli_msg_id IS NOT NULL AND messages.cli_msg_id = r.cli_msg_id)
+                            OR (messages.media_url IS NOT NULL AND messages.media_url = r.media_url)
+                            OR (messages.media_thumb_url IS NOT NULL AND messages.media_thumb_url = r.media_thumb_url)
+                        )
+                  );",
         )?;
         Ok(())
     }
@@ -411,12 +469,109 @@ pub fn format_sidebar_preview(
 
     /// Insert or ignore a message, index Vietnamese-folded text in FTS5,
     /// and update thread metadata (`is_group`, `last_preview`, `unread_count`).
+    ///
+    /// Automatically deduplicates optimistic `local_*` outbound placeholders against
+    /// real Zalo server echoes (regardless of arrival order) while preserving local
+    /// `media_hash` and `thumb_hash`.
     pub fn insert_message_with_options(
         &self,
         m: &MessageRecord,
         is_group: bool,
         increment_unread: bool,
     ) -> Result<bool> {
+        let mut effective_media_hash = m.media_hash.clone();
+        let mut effective_thumb_hash = m.thumb_hash.clone();
+
+        if m.is_self {
+            if m.msg_id.starts_with("local_") {
+                // Case A: WS server echo already arrived before local placeholder -> merge hashes & skip duplicate!
+                let existing_real: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT msg_id FROM messages
+                         WHERE thread_id = ?1
+                           AND msg_id NOT LIKE 'local_%'
+                           AND msg_type = ?2
+                           AND ABS(ts_ms - ?3) <= 120000
+                           AND (
+                               (?4 IS NOT NULL AND cli_msg_id = ?4)
+                               OR (?5 IS NOT NULL AND media_url = ?5)
+                               OR (?6 IS NOT NULL AND media_thumb_url = ?6)
+                           )
+                         LIMIT 1",
+                        params![
+                            m.thread_id,
+                            m.msg_type,
+                            m.ts_ms,
+                            m.cli_msg_id,
+                            m.media_url,
+                            m.media_thumb_url
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(real_id) = existing_real {
+                    let _ = self.conn.execute(
+                        "UPDATE messages
+                         SET media_hash = COALESCE(media_hash, ?2),
+                             thumb_hash = COALESCE(thumb_hash, ?3),
+                             media_filename = COALESCE(media_filename, ?4),
+                             media_size_bytes = COALESCE(media_size_bytes, ?5)
+                         WHERE msg_id = ?1",
+                        params![
+                            real_id,
+                            m.media_hash,
+                            m.thumb_hash,
+                            m.media_filename,
+                            m.media_size_bytes
+                        ],
+                    );
+                    return Ok(false);
+                }
+            } else {
+                // Case B: Real server echo arrived after local_* placeholder -> upgrade in place!
+                let local_dup: Option<(String, Option<String>, Option<String>)> = self
+                    .conn
+                    .query_row(
+                        "SELECT msg_id, media_hash, thumb_hash FROM messages
+                         WHERE thread_id = ?1
+                           AND msg_id LIKE 'local_%'
+                           AND msg_type = ?2
+                           AND ABS(ts_ms - ?3) <= 120000
+                           AND (
+                               (?4 IS NOT NULL AND cli_msg_id = ?4)
+                               OR (?5 IS NOT NULL AND media_url = ?5)
+                               OR (?6 IS NOT NULL AND media_thumb_url = ?6)
+                           )
+                         LIMIT 1",
+                        params![
+                            m.thread_id,
+                            m.msg_type,
+                            m.ts_ms,
+                            m.cli_msg_id,
+                            m.media_url,
+                            m.media_thumb_url
+                        ],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                if let Some((local_id, l_mh, l_th)) = local_dup {
+                    if effective_media_hash.is_none() {
+                        effective_media_hash = l_mh;
+                    }
+                    if effective_thumb_hash.is_none() {
+                        effective_thumb_hash = l_th;
+                    }
+                    let _ = self
+                        .conn
+                        .execute("DELETE FROM messages_fts WHERE msg_id = ?1", params![local_id]);
+                    let _ = self
+                        .conn
+                        .execute("DELETE FROM messages WHERE msg_id = ?1", params![local_id]);
+                }
+            }
+        }
+
         let folded = fold_vietnamese(&m.content);
         let sender_folded = fold_vietnamese(&m.sender_name);
         let changed = self.conn.execute(
@@ -435,10 +590,10 @@ pub fn format_sidebar_preview(
                 m.content,
                 folded,
                 m.msg_type,
-                m.media_hash,
+                effective_media_hash,
                 m.media_url,
                 m.media_thumb_url,
-                m.thumb_hash,
+                effective_thumb_hash,
                 m.media_filename,
                 m.media_size_bytes,
                 m.reactions_json,
@@ -447,6 +602,18 @@ pub fn format_sidebar_preview(
                 m.synced_remote as i64
             ],
         )?;
+
+        // If exact same msg_id already existed (e.g. SendImage returned real msgId and WS echoed same msgId),
+        // backfill any missing local hashes cleanly.
+        if changed == 0 && (effective_media_hash.is_some() || effective_thumb_hash.is_some()) {
+            let _ = self.conn.execute(
+                "UPDATE messages
+                 SET media_hash = COALESCE(media_hash, ?2),
+                     thumb_hash = COALESCE(thumb_hash, ?3)
+                 WHERE msg_id = ?1",
+                params![m.msg_id, effective_media_hash, effective_thumb_hash],
+            );
+        }
 
         if changed > 0 {
             self.conn.execute(
@@ -1878,5 +2045,100 @@ mod tests {
         let ecards = store.list_recent_ecards(5).expect("ecards");
         assert_eq!(ecards.len(), 1);
         assert_eq!(ecards[0].msg_id, "ec1");
+    }
+
+    #[test]
+    fn deduplicates_local_sent_photo_against_server_ws_echo() {
+        let store = MessageStore::open_in_memory().expect("open");
+        let local_photo = MessageRecord {
+            msg_id: "local_img_1700000100".into(),
+            cli_msg_id: Some("1700000100".into()),
+            thread_id: "peer1".into(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            is_self: true,
+            content: "[Hình ảnh]".into(),
+            msg_type: "chat.photo".into(),
+            media_hash: Some("hash_orig".into()),
+            media_url: Some("https://f1.zdn.vn/hd_1.jpg".into()),
+            media_thumb_url: Some("https://f1.zdn.vn/thumb_1.jpg".into()),
+            thumb_hash: Some("hash_thumb".into()),
+            media_filename: Some("bill.png".into()),
+            media_size_bytes: Some(12345),
+            reactions_json: None,
+            is_recalled: false,
+            ts_ms: 1_700_000_100_000,
+            synced_remote: false,
+        };
+        assert!(store
+            .insert_message_with_options(&local_photo, false, false)
+            .expect("insert local"));
+
+        // Server WS echo arrives 400ms later with real numeric msgId
+        let server_echo = MessageRecord {
+            msg_id: "7491827364".into(),
+            cli_msg_id: Some("1700000100".into()),
+            thread_id: "peer1".into(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            is_self: true,
+            content: "[Hình ảnh]".into(),
+            msg_type: "chat.photo".into(),
+            media_hash: None,
+            media_url: Some("https://f1.zdn.vn/hd_1.jpg".into()),
+            media_thumb_url: Some("https://f1.zdn.vn/thumb_1.jpg".into()),
+            thumb_hash: None,
+            media_filename: None,
+            media_size_bytes: None,
+            reactions_json: None,
+            is_recalled: false,
+            ts_ms: 1_700_000_100_400,
+            synced_remote: false,
+        };
+        assert!(store
+            .insert_message_with_options(&server_echo, false, false)
+            .expect("insert echo"));
+
+        let msgs = store.get_messages("peer1", 10).expect("msgs");
+        assert_eq!(msgs.len(), 1, "Sent photo must NOT duplicate into 2 photos");
+        assert_eq!(msgs[0].msg_id, "7491827364");
+        assert_eq!(msgs[0].media_hash.as_deref(), Some("hash_orig"));
+        assert_eq!(msgs[0].thumb_hash.as_deref(), Some("hash_thumb"));
+
+        // Reverse order: WS echo arrives first, then local placeholder arrives -> still 1 message!
+        let echo2 = MessageRecord {
+            msg_id: "7491829999".into(),
+            cli_msg_id: Some("1700000200".into()),
+            thread_id: "peer1".into(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            is_self: true,
+            content: "[Hình ảnh]".into(),
+            msg_type: "chat.photo".into(),
+            media_hash: None,
+            media_url: Some("https://f1.zdn.vn/hd_2.jpg".into()),
+            media_thumb_url: Some("https://f1.zdn.vn/thumb_2.jpg".into()),
+            thumb_hash: None,
+            media_filename: None,
+            media_size_bytes: None,
+            reactions_json: None,
+            is_recalled: false,
+            ts_ms: 1_700_000_200_000,
+            synced_remote: false,
+        };
+        let local2 = MessageRecord {
+            msg_id: "local_img_1700000200".into(),
+            cli_msg_id: Some("1700000200".into()),
+            media_hash: Some("hash_orig_2".into()),
+            thumb_hash: Some("hash_thumb_2".into()),
+            ts_ms: 1_700_000_200_300,
+            ..echo2.clone()
+        };
+        assert!(store.insert_message_with_options(&echo2, false, false).expect("echo2"));
+        assert!(!store.insert_message_with_options(&local2, false, false).expect("local2 skipped"));
+        let msgs2 = store.get_messages("peer1", 10).expect("msgs2");
+        assert_eq!(msgs2.len(), 2);
+        assert_eq!(msgs2[1].msg_id, "7491829999");
+        assert_eq!(msgs2[1].thumb_hash.as_deref(), Some("hash_thumb_2"));
     }
 }

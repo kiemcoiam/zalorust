@@ -1575,8 +1575,11 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                         }
 
                                         let rec = MessageRecord {
-                                            msg_id: format!("local_img_{now}"),
-                                            cli_msg_id: Some(format!("local_img_{now}")),
+                                            msg_id: uploaded
+                                                .msg_id
+                                                .clone()
+                                                .unwrap_or_else(|| format!("local_img_{}", uploaded.client_id)),
+                                            cli_msg_id: Some(uploaded.client_id.to_string()),
                                             thread_id: thread_id.clone(),
                                             sender_id: session.own_uid(),
                                             sender_name: "Bạn".into(),
@@ -1639,8 +1642,11 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                                     });
                                                 }
                                                 let rec = MessageRecord {
-                                                    msg_id: format!("local_file_{now}"),
-                                                    cli_msg_id: Some(format!("local_file_{now}")),
+                                                    msg_id: uploaded
+                                                        .msg_id
+                                                        .clone()
+                                                        .unwrap_or_else(|| format!("local_file_{}", uploaded.client_id)),
+                                                    cli_msg_id: Some(uploaded.client_id.to_string()),
                                                     thread_id: thread_id.clone(),
                                                     sender_id: session.own_uid(),
                                                     sender_name: "Bạn".into(),

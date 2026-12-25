@@ -3265,6 +3265,7 @@ impl ZaloApp {
                                                 album_msgs.len()
                                             );
 
+                                            let album_w = album_grid_exact_width(album_msgs.len());
                                             ui.add_space(if same_sender_as_prev { 2.0 } else { 8.0 });
                                             if first.is_self {
                                                 ui.with_layout(
@@ -3279,6 +3280,8 @@ impl ZaloApp {
                                                             .corner_radius(CornerRadius::same(12))
                                                             .inner_margin(Margin::same(8))
                                                             .show(ui, |ui| {
+                                                                ui.set_width(album_w);
+                                                                ui.set_max_width(album_w);
                                                                 ui.with_layout(
                                                                     Layout::top_down(Align::LEFT),
                                                                     |ui| {
@@ -3333,6 +3336,8 @@ impl ZaloApp {
                                                             .corner_radius(CornerRadius::same(12))
                                                             .inner_margin(Margin::same(8))
                                                             .show(ui, |ui| {
+                                                                ui.set_width(album_w);
+                                                                ui.set_max_width(album_w);
                                                                 ui.with_layout(
                                                                     Layout::top_down(Align::LEFT),
                                                                     |ui| {
@@ -3697,12 +3702,11 @@ impl ZaloApp {
     ) {
         let p = self.palette;
         let count = photos.len();
-        let (cols, tile_sz) = match count {
-            2 => (2usize, 162.0_f32),
-            4 => (2usize, 154.0_f32),
-            _ => (3usize, 112.0_f32),
-        };
+        let (cols, tile_sz) = album_grid_layout(count);
         let gap = 4.0_f32;
+        let exact_w = album_grid_exact_width(count);
+        ui.set_width(exact_w);
+        ui.set_max_width(exact_w);
         let mut thumb_reqs: Vec<String> = Vec::new();
 
         for row_chunk in photos.chunks(cols) {
@@ -8696,6 +8700,21 @@ fn group_messages_with_albums(msgs: &[MessageRecord]) -> Vec<ChatDisplayGroup> {
         i = j;
     }
     out
+}
+
+fn album_grid_layout(count: usize) -> (usize, f32) {
+    match count {
+        2 => (2, 162.0),
+        4 => (2, 154.0),
+        _ => (3, 112.0),
+    }
+}
+
+fn album_grid_exact_width(count: usize) -> f32 {
+    let (cols, tile_sz) = album_grid_layout(count);
+    let shown_cols = count.min(cols).max(1) as f32;
+    let gap = 4.0_f32;
+    shown_cols * tile_sz + (shown_cols - 1.0) * gap
 }
 
 fn is_photo_msg(msg: &MessageRecord) -> bool {

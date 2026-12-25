@@ -52,6 +52,8 @@ pub struct UploadedPhoto {
     pub width: u32,
     pub height: u32,
     pub client_id: u64,
+    #[serde(default)]
+    pub msg_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +64,16 @@ pub struct UploadedFile {
     pub file_size: u64,
     pub checksum: String,
     pub client_id: u64,
+    #[serde(default)]
+    pub msg_id: Option<String>,
+}
+
+fn extract_media_sent_msg_id(dec: &Value) -> Option<String> {
+    dec.pointer("/data/msgId")
+        .or_else(|| dec.pointer("/data/messageId"))
+        .or_else(|| dec.get("msgId"))
+        .and_then(value_as_string)
+        .filter(|s| !s.trim().is_empty() && s != "0")
 }
 
 /// Split raw media bytes into 1-indexed `(chunk_id, total_chunks, slice)` chunks.
@@ -140,8 +152,9 @@ pub async fn upload_and_send_photo(
         last_data = dec.get("data").cloned().unwrap_or(dec);
     }
 
-    let uploaded = parse_photo_upload_result(&last_data, width, height, client_id)?;
-    send_uploaded_photo(session, thread_id, is_group, &uploaded, total_size).await?;
+    let mut uploaded = parse_photo_upload_result(&last_data, width, height, client_id)?;
+    let send_dec = send_uploaded_photo(session, thread_id, is_group, &uploaded, total_size).await?;
+    uploaded.msg_id = extract_media_sent_msg_id(&send_dec);
     Ok(uploaded)
 }
 
@@ -306,9 +319,12 @@ pub async fn upload_and_send_file(
         file_size: total_size,
         checksum,
         client_id,
+        msg_id: None,
     };
 
-    send_uploaded_file(session, thread_id, is_group, &uploaded).await?;
+    let send_dec = send_uploaded_file(session, thread_id, is_group, &uploaded).await?;
+    let mut uploaded = uploaded;
+    uploaded.msg_id = extract_media_sent_msg_id(&send_dec);
     Ok(uploaded)
 }
 
@@ -423,6 +439,7 @@ pub fn parse_photo_upload_result(
         width: width.max(1),
         height: height.max(1),
         client_id,
+        msg_id: None,
     })
 }
 
@@ -475,6 +492,7 @@ mod tests {
             width: 800,
             height: 600,
             client_id: 12345,
+            msg_id: None,
         };
         let grp_body = build_photo_send_body("imei-1", "999", true, &photo, 4096);
         assert_eq!(grp_body["grid"], "999");
