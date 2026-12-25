@@ -1005,18 +1005,20 @@ pub fn sync2_record_to_chat_message(
             .unwrap_or_else(|| effective_sender_id.clone())
     };
 
-    let wire_type = match rec.msg_type {
+    let mut wire_type = match rec.msg_type {
         0 => "webchat",
         2 => "chat.doodle",
         3 | 4 | 31 => "chat.photo",
         6 => "chat.voice",
         10 => "chat.sticker",
         12 => "chat.recommended",
+        14 | 15 => "chat.ecard",
         18 => "chat.location.new",
         19 | 25 => "chat.video.msg",
         22 => "share.file",
         23 => "chat.gif",
         26 => "group.poll",
+        27 | 28 => "chat.reminder",
         36 => "chat.undo",
         _ => "webchat",
     }
@@ -1045,6 +1047,13 @@ pub fn sync2_record_to_chat_message(
                 || act_low.starts_with("recommened.receivecall")
                 || act_low.starts_with("recommended.receivecall")
                 || att.title.as_deref().map(str::trim) == Some("sendBubbleMessage");
+
+            if act_low.contains("ecard") || act_low.contains("birthday") || act_low.contains("bday")
+            {
+                wire_type = "chat.ecard".to_string();
+            } else if act_low.contains("reminder") {
+                wire_type = "chat.reminder".to_string();
+            }
 
             if is_call_att {
                 content = format_call_bubble_text(
@@ -1079,7 +1088,18 @@ pub fn sync2_record_to_chat_message(
                     .thumb
                     .as_deref()
                     .filter(|s| s.starts_with("http"))
-                    .map(str::to_string);
+                    .map(str::to_string)
+                    .or_else(|| {
+                        params_json.as_ref().and_then(|v| {
+                            v.get("thumb")
+                                .or_else(|| v.get("bg"))
+                                .or_else(|| v.get("image"))
+                                .or_else(|| v.get("cover"))
+                                .and_then(Value::as_str)
+                                .filter(|s| s.starts_with("http"))
+                                .map(str::to_string)
+                        })
+                    });
                 media_filename = att
                     .title
                     .as_deref()
@@ -1101,7 +1121,18 @@ pub fn sync2_record_to_chat_message(
                     .as_ref()
                     .and_then(|v| v.get("height"))
                     .and_then(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()));
-                if content.trim().is_empty() || content.trim() == "sendBubbleMessage" {
+                if wire_type == "chat.ecard" || wire_type == "chat.reminder" {
+                    let formatted = crate::chat::format_ecard_content(
+                        &wire_type,
+                        att.title.as_deref(),
+                        att.description.as_deref(),
+                        params_json.as_ref(),
+                        att.href.as_deref(),
+                    );
+                    if !formatted.trim().is_empty() {
+                        content = formatted;
+                    }
+                } else if content.trim().is_empty() || content.trim() == "sendBubbleMessage" {
                     content = match wire_type.as_str() {
                         "chat.photo" | "chat.gif" | "chat.doodle" => "[Hình ảnh]".into(),
                         "chat.video.msg" => "[Video]".into(),
@@ -1113,12 +1144,41 @@ pub fn sync2_record_to_chat_message(
                             "📊 Bình chọn: {}",
                             att.title.as_deref().unwrap_or("Bình chọn nhóm")
                         ),
-                        _ => att
-                            .title
-                            .clone()
-                            .filter(|s| s.trim() != "sendBubbleMessage")
-                            .or_else(|| att.description.clone())
-                            .unwrap_or_default(),
+                        _ => {
+                            let mut pieces = Vec::new();
+                            if let Some(t) = att
+                                .title
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && *s != "sendBubbleMessage")
+                            {
+                                pieces.push(t.to_string());
+                            }
+                            if let Some(d) = att
+                                .description
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                if !pieces.iter().any(|p| p.contains(d)) {
+                                    pieces.push(d.to_string());
+                                }
+                            }
+                            if let Some(p_txt) = params_json.as_ref().and_then(|p| {
+                                p.get("msg")
+                                    .or_else(|| p.get("text"))
+                                    .or_else(|| p.get("wish"))
+                                    .or_else(|| p.get("description"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            }) {
+                                if !pieces.iter().any(|p| p.contains(p_txt)) {
+                                    pieces.push(p_txt.to_string());
+                                }
+                            }
+                            pieces.join("\n")
+                        }
                     };
                 }
             }
@@ -1141,8 +1201,15 @@ pub fn sync2_record_to_chat_message(
     if wire_type == "chat.undo" {
         content = "[Tin nhắn đã bị thu hồi]".into();
     }
-    if content.trim().is_empty() && media_url.is_none() {
+    if content.trim().is_empty() && media_url.is_none() && media_thumb_url.is_none() {
         return None;
+    }
+    if content.trim().is_empty() && media_thumb_url.is_some() {
+        content = if wire_type == "chat.ecard" {
+            "🎁 [Thiệp chúc mừng]".into()
+        } else {
+            "[Hình ảnh]".into()
+        };
     }
 
     Some(ChatMessage {
@@ -1359,5 +1426,46 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn sync_v2_preserves_birthday_ecard_with_thumb_and_params() {
+        let rec = Sync2MessageRecord {
+            global_id: "99001".into(),
+            client_id: 99002,
+            sender_id: "222".into(),
+            content: String::new(),
+            msg_type: 14,
+            timestamp: 1_700_000_123_000,
+            meta: Some(Sync2MetaData {
+                attachs: vec![Sync2Attach {
+                    title: Some("Chúc mừng sinh nhật!".into()),
+                    description: Some("Chúc tuổi mới rực rỡ".into()),
+                    thumb: Some("https://f1-zpg-r.zdn.vn/card_bg.jpg".into()),
+                    params: Some("{\"wish\":\"Nhiều niềm vui!\"}".into()),
+                    action: Some("ecard.birthday".into()),
+                    ..Default::default()
+                }],
+                quote: None,
+            }),
+            ..Default::default()
+        };
+        let cm = sync2_record_to_chat_message(
+            &rec,
+            "grp1",
+            true,
+            "111",
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .expect("birthday ecard must not be dropped");
+        assert_eq!(cm.msg_type, "chat.ecard");
+        assert!(cm.content.contains("Chúc mừng sinh nhật!"));
+        assert!(cm.content.contains("Chúc tuổi mới rực rỡ"));
+        assert!(cm.content.contains("Nhiều niềm vui!"));
+        assert_eq!(
+            cm.media_thumb_url.as_deref(),
+            Some("https://f1-zpg-r.zdn.vn/card_bg.jpg")
+        );
     }
 }

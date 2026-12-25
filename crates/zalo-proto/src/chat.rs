@@ -44,6 +44,8 @@ pub struct ThreadInfo {
     pub last_ts_ms: i64,
     #[serde(default)]
     pub meta_version: String,
+    #[serde(default)]
+    pub dob_md: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +194,7 @@ pub async fn get_friends(session: &Session) -> Result<Vec<ThreadInfo>> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let dob_md = extract_dob_md(item);
             Some(ThreadInfo {
                 id,
                 name,
@@ -200,6 +203,7 @@ pub async fn get_friends(session: &Session) -> Result<Vec<ThreadInfo>> {
                 last_preview: String::new(),
                 last_ts_ms: 0,
                 meta_version: String::new(),
+                dob_md,
             })
         })
         .collect();
@@ -210,12 +214,13 @@ pub async fn get_friends(session: &Session) -> Result<Vec<ThreadInfo>> {
                 0,
                 ThreadInfo {
                     id: li.send2me_id.clone(),
-                    name: "Cloud của tôi (Lưu trữ)".into(),
+                    name: "My Documents (Cloud của tôi)".into(),
                     avatar: None,
                     is_group: false,
                     last_preview: String::new(),
                     last_ts_ms: 0,
                     meta_version: String::new(),
+                    dob_md: String::new(),
                 },
             );
         }
@@ -361,9 +366,16 @@ pub async fn send_reaction(
     if !session.is_logged_in() {
         bail!("Chưa đăng nhập Zalo");
     }
-    let cid = cli_msg_id.unwrap_or(msg_id);
+    let trimmed_mid = msg_id.trim();
+    if trimmed_mid.is_empty() || trimmed_mid.starts_with("local_") {
+        bail!("Tin nhắn chưa có mã máy chủ (msgId) để thả cảm xúc");
+    }
+    let cid = cli_msg_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("local_"))
+        .unwrap_or(trimmed_mid);
     let r_msg = json!([{
-        "gMsgID": msg_id.parse::<i64>().unwrap_or(0),
+        "gMsgID": trimmed_mid.parse::<i64>().unwrap_or(0),
         "cMsgID": cid.parse::<i64>().unwrap_or(0),
         "msgType": 1
     }]);
@@ -382,23 +394,47 @@ pub async fn send_reaction(
         ("imei", json!(session.imei)),
     ]);
     let enc = session.encoded_params(&body)?;
-    let url = if is_group {
-        format!(
-            "{}/api/group/reaction?{}",
-            session.domains.group,
-            session.common_params()
-        )
+    let api_path = if is_group {
+        "/api/group/reaction"
     } else {
-        format!(
-            "{}/api/message/reaction?{}",
-            session.domains.chat,
-            session.common_params()
-        )
+        "/api/message/reaction"
     };
-    let raw = session.post_form(&url, format!("params={enc}")).await?;
-    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-    check_decrypted_error(&dec)?;
-    Ok(dec)
+
+    // Zalo serves reactions on `zpw_service_map_v3["reaction"]` (typically `reaction-wpa.chat.zalo.me`
+    // or `tt-reaction-wpa.chat.zalo.me`). Try primary host first, falling back cleanly on HTTP 404.
+    let mut hosts: Vec<&str> = Vec::with_capacity(4);
+    let primary = session.domains.reaction.trim_end_matches('/');
+    if !primary.is_empty() {
+        hosts.push(primary);
+    }
+    for fallback in [
+        "https://reaction-wpa.chat.zalo.me",
+        "https://tt-reaction-wpa.chat.zalo.me",
+    ] {
+        if !hosts.contains(&fallback) {
+            hosts.push(fallback);
+        }
+    }
+
+    let mut last_err: Option<anyhow::Error> = None;
+    for host in hosts {
+        let url = format!("{host}{api_path}?{}", session.common_params());
+        match session.post_form(&url, format!("params={enc}")).await {
+            Ok(raw) => {
+                let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                check_decrypted_error(&dec)?;
+                return Ok(dec);
+            }
+            Err(e) => {
+                let is_404 = e.to_string().contains("404");
+                last_err = Some(e);
+                if !is_404 {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Không gửi được cảm xúc lên máy chủ Zalo")))
 }
 
 /// Recall / Undo a previously sent message (`/api/message/undo` or `/api/group/undomsg`).
@@ -1661,7 +1697,20 @@ fn parse_message_content(
                 .get("thumb")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(str::to_string);
+                .map(str::to_string)
+                .or_else(|| {
+                    params_val.as_ref().and_then(|p| {
+                        p.get("thumb")
+                            .or_else(|| p.get("bg"))
+                            .or_else(|| p.get("image"))
+                            .or_else(|| p.get("cover"))
+                            .or_else(|| p.get("icon"))
+                            .or_else(|| p.get("bgImage"))
+                            .and_then(Value::as_str)
+                            .filter(|s| s.starts_with("http"))
+                            .map(str::to_string)
+                    })
+                });
 
             let media_url = if msg_type == "chat.sticker" {
                 let sid = obj.get("id").and_then(value_as_string);
@@ -1748,10 +1797,17 @@ fn parse_message_content(
                         }
                     } else {
                         let mut parts = Vec::new();
-                        if let Some(t) = title.filter(|s| s != "sendBubbleMessage") {
+                        if let Some(t) = title.clone().filter(|s| s != "sendBubbleMessage") {
                             parts.push(format!("🔗 {t}"));
-                        } else if let Some(d) = description.clone() {
-                            parts.push(format!("🔗 {d}"));
+                        }
+                        if let Some(d) = description.clone() {
+                            if !parts.iter().any(|p| p.contains(&d)) {
+                                if parts.is_empty() {
+                                    parts.push(format!("🔗 {d}"));
+                                } else {
+                                    parts.push(d);
+                                }
+                            }
                         }
                         if let Some(ref link) = href {
                             if link.starts_with("http") && !parts.iter().any(|p| p.contains(link)) {
@@ -1777,10 +1833,13 @@ fn parse_message_content(
                     Some(loc) => format!("📍 Vị trí: {loc}"),
                     None => "📍 [Vị trí chia sẻ]".into(),
                 },
-                "chat.ecard" => match title.or(description) {
-                    Some(card) => format!("🎁 Thiệp: {card}"),
-                    None => "🎁 [Thiệp chúc mừng]".into(),
-                },
+                "chat.ecard" | "chat.birthday" => format_ecard_content(
+                    msg_type,
+                    title.as_deref(),
+                    description.as_deref(),
+                    params_val.as_ref(),
+                    href.as_deref(),
+                ),
                 "chat.call" => format_call_bubble_text(
                     title.as_deref().unwrap_or(""),
                     action,
@@ -1788,15 +1847,27 @@ fn parse_message_content(
                     description.as_deref(),
                     is_self,
                 ),
-                "chat.reminder" => match title.or(description) {
-                    Some(r) => format!("⏰ Nhắc hẹn: {r}"),
-                    None => "⏰ [Nhắc hẹn]".into(),
-                },
+                "chat.reminder" => format_ecard_content(
+                    msg_type,
+                    title.as_deref(),
+                    description.as_deref(),
+                    params_val.as_ref(),
+                    href.as_deref(),
+                ),
                 "chat.photo" => title.unwrap_or_else(|| "[Hình ảnh]".into()),
                 "chat.gif" => title.unwrap_or_else(|| "[Ảnh GIF]".into()),
                 "chat.doodle" => "[Hình vẽ]".into(),
                 "share.file" => title.unwrap_or_else(|| "[Tệp đính kèm]".into()),
                 "chat.sticker" => "[Sticker]".into(),
+                other if other.starts_with("chat.ecard") || other.contains("birthday") => {
+                    format_ecard_content(
+                        other,
+                        title.as_deref(),
+                        description.as_deref(),
+                        params_val.as_ref(),
+                        href.as_deref(),
+                    )
+                }
                 other => {
                     if let Some(t) = title.or(description) {
                         t
@@ -1832,6 +1903,197 @@ fn parse_message_content(
             height: None,
         },
     }
+}
+
+/// Format `chat.ecard`, `chat.birthday`, and `chat.reminder` messages preserving
+/// title, description, rich `params` wish text, and clickable web links.
+pub fn format_ecard_content(
+    msg_type: &str,
+    title: Option<&str>,
+    description: Option<&str>,
+    params: Option<&Value>,
+    href: Option<&str>,
+) -> String {
+    let clean_opt = |s: Option<&str>| -> Option<String> {
+        s.map(str::trim)
+            .filter(|v| !v.is_empty() && *v != "sendBubbleMessage")
+            .map(str::to_string)
+    };
+
+    let t = clean_opt(title);
+    let d = clean_opt(description);
+
+    let mut extra_lines: Vec<String> = Vec::new();
+    if let Some(p) = params {
+        for key in [
+            "wish",
+            "msg",
+            "message",
+            "text",
+            "subTitle",
+            "subtitle",
+            "eventName",
+            "desc",
+            "description",
+            "content",
+            "note",
+            "greeting",
+        ] {
+            if let Some(val) = p.get(key).and_then(Value::as_str).map(str::trim) {
+                if !val.is_empty() && val != "sendBubbleMessage" {
+                    let dup_t = t.as_deref().is_some_and(|x| x.contains(val));
+                    let dup_d = d.as_deref().is_some_and(|x| x.contains(val));
+                    if !dup_t && !dup_d && !extra_lines.iter().any(|l| l.contains(val)) {
+                        extra_lines.push(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let is_reminder = msg_type == "chat.reminder"
+        || t.as_deref()
+            .is_some_and(|s| s.contains('⏰') || s.to_lowercase().contains("nhắc"));
+    let is_birthday = msg_type.contains("birthday")
+        || t.as_deref().is_some_and(|s| {
+            let low = s.to_lowercase();
+            low.contains("sinh nhật") || low.contains("birthday") || low.contains("hpbd")
+        })
+        || d.as_deref().is_some_and(|s| {
+            let low = s.to_lowercase();
+            low.contains("sinh nhật") || low.contains("birthday")
+        })
+        || extra_lines.iter().any(|s| {
+            let low = s.to_lowercase();
+            low.contains("sinh nhật") || low.contains("birthday")
+        });
+
+    let prefix = if is_birthday {
+        "🎂 Sinh nhật"
+    } else if is_reminder {
+        "⏰ Nhắc hẹn"
+    } else {
+        "🎁 Thiệp"
+    };
+
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(title_s) = t {
+        if title_s.starts_with('🎁') || title_s.starts_with('🎂') || title_s.starts_with('⏰')
+        {
+            lines.push(title_s);
+        } else {
+            lines.push(format!("{prefix}: {title_s}"));
+        }
+    }
+    if let Some(desc_s) = d {
+        if lines.is_empty() {
+            lines.push(format!("{prefix}: {desc_s}"));
+        } else if !lines.iter().any(|l| l.contains(&desc_s)) {
+            lines.push(desc_s);
+        }
+    }
+    for ex in extra_lines {
+        if lines.is_empty() {
+            lines.push(format!("{prefix}: {ex}"));
+        } else if !lines.iter().any(|l| l.contains(&ex)) {
+            lines.push(ex);
+        }
+    }
+
+    if let Some(link) = clean_opt(href) {
+        let is_img = link.ends_with(".jpg")
+            || link.ends_with(".jpeg")
+            || link.ends_with(".png")
+            || link.ends_with(".webp")
+            || link.ends_with(".gif");
+        if link.starts_with("http") && !is_img && !lines.iter().any(|l| l.contains(&link)) {
+            lines.push(link);
+        }
+    }
+
+    if lines.is_empty() {
+        if is_birthday {
+            "🎂 [Thiệp chúc mừng sinh nhật]".into()
+        } else if is_reminder {
+            "⏰ [Nhắc hẹn]".into()
+        } else {
+            "🎁 [Thiệp chúc mừng]".into()
+        }
+    } else {
+        lines.join("\n")
+    }
+}
+
+/// Extract normalized `"DD/MM"` birthday string from a Zalo friend JSON entry
+/// (`sdob` like `"25/12/1995"` or `dob` unix timestamp in seconds).
+pub fn extract_dob_md(item: &Value) -> String {
+    if let Some(sdob) = item.get("sdob").and_then(Value::as_str).map(str::trim) {
+        if let Some(md) = normalize_sdob_md(sdob) {
+            return md;
+        }
+    }
+    if let Some(dob_sec) = item.get("dob").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    }) {
+        if dob_sec != 0 {
+            let secs = if dob_sec.abs() > 100_000_000_000 {
+                dob_sec / 1000
+            } else {
+                dob_sec
+            };
+            // Shift to UTC+7 (Vietnam standard time)
+            let (month, day) = civil_month_day_from_unix_secs(secs + 7 * 3600);
+            if (1..=12).contains(&month) && (1..=31).contains(&day) {
+                return format!("{day:02}/{month:02}");
+            }
+        }
+    }
+    String::new()
+}
+
+fn normalize_sdob_md(raw: &str) -> Option<String> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() || cleaned == "0" || cleaned == "00/00/0000" {
+        return None;
+    }
+    // Format DD/MM/YYYY or DD/MM
+    if cleaned.contains('/') {
+        let parts: Vec<&str> = cleaned.split('/').collect();
+        if parts.len() >= 2 {
+            let d: u32 = parts[0].trim().parse().ok()?;
+            let m: u32 = parts[1].trim().parse().ok()?;
+            if (1..=31).contains(&d) && (1..=12).contains(&m) {
+                return Some(format!("{d:02}/{m:02}"));
+            }
+        }
+    }
+    // Format YYYY-MM-DD
+    if cleaned.contains('-') {
+        let parts: Vec<&str> = cleaned.split('-').collect();
+        if parts.len() == 3 {
+            let m: u32 = parts[1].trim().parse().ok()?;
+            let d: u32 = parts[2].trim().parse().ok()?;
+            if (1..=31).contains(&d) && (1..=12).contains(&m) {
+                return Some(format!("{d:02}/{m:02}"));
+            }
+        }
+    }
+    None
+}
+
+/// Howard Hinnant's civil-from-days algorithm returning `(month, day)` in 1..=12, 1..=31.
+fn civil_month_day_from_unix_secs(unix_secs: i64) -> (u32, u32) {
+    let days = unix_secs.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (m as u32, d as u32)
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -2068,5 +2330,57 @@ mod tests {
         assert!(reacts[1].is_group);
         assert_eq!(reacts[1].reaction_key, "like");
         assert_eq!(reacts[1].emoji, "👍");
+    }
+
+    #[test]
+    fn parses_ecard_birthday_with_description_params_and_thumb() {
+        let raw = json!({
+            "msgId": "8801",
+            "uidFrom": "222",
+            "idTo": "999",
+            "dName": "Zalo",
+            "msgType": "chat.ecard",
+            "ts": "1700000950000",
+            "content": {
+                "title": "Chúc mừng sinh nhật Bảo Thuận!",
+                "description": "Chúc bạn tuổi mới nhiều sức khỏe và thành công",
+                "thumb": "https://f1-zpg-r.zdn.vn/bday_card.jpg",
+                "href": "https://zalo.me/bday/123",
+                "params": "{\"wish\":\"Luôn vui vẻ nhé!\"}"
+            }
+        });
+        let msg = parse_ws_msg_object(&raw, "111", true).expect("parse ecard");
+        assert!(msg.content.contains("Chúc mừng sinh nhật Bảo Thuận!"));
+        assert!(msg.content.contains("Chúc bạn tuổi mới"));
+        assert!(msg.content.contains("Luôn vui vẻ nhé!"));
+        assert_eq!(
+            msg.media_thumb_url.as_deref(),
+            Some("https://f1-zpg-r.zdn.vn/bday_card.jpg")
+        );
+
+        let reminder_card = json!({
+            "msgId": "8802",
+            "uidFrom": "222",
+            "idTo": "999",
+            "dName": "Zalo",
+            "msgType": "chat.ecard",
+            "ts": "1700000951000",
+            "content": {
+                "title": "⏰ HÀNG MỚI - TRƯNG BÀY",
+                "description": "Kiểm kho lúc 08:30 sáng nay"
+            }
+        });
+        let rm = parse_ws_msg_object(&reminder_card, "111", true).expect("parse reminder ecard");
+        assert!(rm.content.contains("⏰ HÀNG MỚI - TRƯNG BÀY"));
+        assert!(rm.content.contains("Kiểm kho lúc 08:30 sáng nay"));
+    }
+
+    #[test]
+    fn extracts_dob_md_from_sdob_and_unix_timestamp() {
+        assert_eq!(extract_dob_md(&json!({"sdob": "25/12/1995"})), "25/12");
+        assert_eq!(extract_dob_md(&json!({"sdob": "1995-03-08"})), "08/03");
+        // 2000-12-25 00:00:00 UTC+7 = 2000-12-24 17:00:00 UTC = 977677200
+        assert_eq!(extract_dob_md(&json!({"dob": 977677200})), "25/12");
+        assert_eq!(extract_dob_md(&json!({"dob": 0})), "");
     }
 }

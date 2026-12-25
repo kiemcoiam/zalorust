@@ -60,6 +60,9 @@ pub struct DesktopConfig {
     pub auto_check_updates: bool,
     pub auto_install_updates: bool,
     pub update_manifest_url: String,
+    pub start_on_dashboard: bool,
+    pub compact_mode: bool,
+    pub sidebar_collapsed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +166,9 @@ impl Default for DesktopConfig {
             auto_check_updates: true,
             auto_install_updates: true,
             update_manifest_url: DEFAULT_UPDATE_MANIFEST_URL.into(),
+            start_on_dashboard: true,
+            compact_mode: false,
+            sidebar_collapsed: false,
         }
     }
 }
@@ -371,5 +377,19 @@ mod tests {
         assert_eq!(loaded.sync.gdrive.client_secret, "GDRIVE_CLIENT_SECRET");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_config_without_new_desktop_fields_uses_defaults() {
+        let legacy_toml = r#"
+[desktop]
+close_to_tray = true
+dark_mode = true
+"#;
+        let parsed: AppConfig = toml::from_str(legacy_toml).expect("parse legacy toml");
+        assert!(parsed.desktop.start_on_dashboard);
+        assert!(!parsed.desktop.compact_mode);
+        assert!(!parsed.desktop.sidebar_collapsed);
+        assert!(parsed.desktop.dark_mode);
     }
 }

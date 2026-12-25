@@ -94,12 +94,20 @@ pub struct Domains {
     pub profile: String,
     pub group: String,
     pub file: String,
+    #[serde(default = "default_reaction_host")]
+    pub reaction: String,
     #[serde(default = "default_sticker_host")]
     pub sticker: String,
     #[serde(default = "default_cloud_msg_host")]
     pub cloud_msg: String,
     #[serde(default = "default_ws")]
     pub ws: Vec<String>,
+}
+
+fn default_reaction_host() -> String {
+    endpoints::service("reaction")
+        .unwrap_or("https://reaction-wpa.chat.zalo.me")
+        .into()
 }
 
 fn default_sticker_host() -> String {
@@ -129,6 +137,7 @@ impl Default for Domains {
             profile: endpoints::service("profile").unwrap().into(),
             group: endpoints::service("group").unwrap().into(),
             file: endpoints::service("file").unwrap().into(),
+            reaction: default_reaction_host(),
             sticker: default_sticker_host(),
             cloud_msg: default_cloud_msg_host(),
             ws: default_ws(),
@@ -171,6 +180,9 @@ impl Domains {
         }
         if let Some(h) = pick("file") {
             self.file = h;
+        }
+        if let Some(h) = pick("reaction") {
+            self.reaction = h;
         }
         if let Some(h) = pick("sticker") {
             self.sticker = h;
@@ -221,6 +233,11 @@ impl Domains {
         if !valid(&self.file) {
             if let Some(h) = endpoints::service("file") {
                 self.file = h.into();
+            }
+        }
+        if !valid(&self.reaction) {
+            if let Some(h) = endpoints::service("reaction") {
+                self.reaction = h.into();
             }
         }
         if !valid(&self.sticker) {
@@ -450,6 +467,9 @@ impl Session {
             .unwrap_or_default();
         let send2me = cfg
             .get("send2me_id")
+            .or_else(|| cfg.pointer("/data/send2me_id"))
+            .or_else(|| cfg.pointer("/account/send2me_id"))
+            .or_else(|| cfg.pointer("/zalo_config/send2me_id"))
             .and_then(value_as_string)
             .unwrap_or_default();
 

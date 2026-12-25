@@ -402,6 +402,7 @@ pub fn parse_recent_conversations(resp: &Value) -> Vec<ThreadInfo> {
                 last_preview,
                 last_ts_ms,
                 meta_version: String::new(),
+                dob_md: String::new(),
             });
         }
     }

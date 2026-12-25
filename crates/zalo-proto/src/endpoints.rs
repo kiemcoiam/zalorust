@@ -7,6 +7,7 @@ pub const SERVICE_MAP_V3: &[(&str, &str)] = &[
     ("conversation", "https://tt-convers-wpa.chat.zalo.me"),
     ("chat", "https://tt-chat3-wpa.chat.zalo.me"),
     ("group", "https://tt-group-wpa.chat.zalo.me"),
+    ("reaction", "https://reaction-wpa.chat.zalo.me"),
     ("sticker", "https://tt-sticker-wpa.chat.zalo.me"),
     ("file", "https://tt-files-wpa.chat.zalo.me"),
     ("zcloud", "https://zcld.chat.zalo.me"),

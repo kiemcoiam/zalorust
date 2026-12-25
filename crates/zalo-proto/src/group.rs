@@ -34,6 +34,7 @@ impl GroupInfo {
             last_preview: String::new(),
             last_ts_ms: 0,
             meta_version: self.version,
+            dob_md: String::new(),
         }
     }
 }

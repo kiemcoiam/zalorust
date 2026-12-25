@@ -101,7 +101,10 @@ pub struct S3CompatibleStore {
 
 impl S3CompatibleStore {
     pub fn new(cfg: S3Config) -> Result<Self> {
-        let http = Client::builder().build()?;
+        let http = Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .timeout(std::time::Duration::from_secs(90))
+            .build()?;
         Ok(Self { cfg, http })
     }
 

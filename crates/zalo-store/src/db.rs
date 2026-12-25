@@ -7,7 +7,9 @@ use std::path::Path;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::models::{MediaBlobMeta, MessageRecord, StoreStats, ThreadRecord};
+use crate::models::{
+    MediaBlobMeta, MessageRecord, RecentEcardItem, RecentMediaItem, StoreStats, ThreadRecord,
+};
 
 pub struct MessageStore {
     conn: Connection,
@@ -125,6 +127,7 @@ impl MessageStore {
         self.ensure_column("threads", "meta_version", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("threads", "is_pinned", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("threads", "is_muted", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("threads", "dob_md", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("messages", "cli_msg_id", "TEXT")?;
         self.ensure_column("messages", "media_thumb_url", "TEXT")?;
         self.ensure_column("messages", "thumb_hash", "TEXT")?;
@@ -169,8 +172,8 @@ impl MessageStore {
 
     pub fn upsert_thread(&self, t: &ThreadRecord) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO threads (id, name, avatar, is_group, last_preview, last_ts_ms, unread_count, meta_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO threads (id, name, avatar, is_group, last_preview, last_ts_ms, unread_count, meta_version, dob_md)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
                 name = CASE WHEN excluded.name != '' THEN excluded.name ELSE threads.name END,
                 avatar = COALESCE(excluded.avatar, threads.avatar),
@@ -178,7 +181,8 @@ impl MessageStore {
                 last_preview = CASE WHEN excluded.last_ts_ms >= threads.last_ts_ms AND excluded.last_preview != '' THEN excluded.last_preview ELSE threads.last_preview END,
                 last_ts_ms = MAX(threads.last_ts_ms, excluded.last_ts_ms),
                 unread_count = MAX(threads.unread_count, excluded.unread_count),
-                meta_version = CASE WHEN excluded.meta_version != '' THEN excluded.meta_version ELSE threads.meta_version END",
+                meta_version = CASE WHEN excluded.meta_version != '' THEN excluded.meta_version ELSE threads.meta_version END,
+                dob_md = CASE WHEN excluded.dob_md != '' THEN excluded.dob_md ELSE threads.dob_md END",
             params![
                 t.id,
                 t.name,
@@ -187,15 +191,52 @@ impl MessageStore {
                 t.last_preview,
                 t.last_ts_ms,
                 t.unread_count,
-                t.meta_version
+                t.meta_version,
+                t.dob_md
             ],
         )?;
         Ok(())
     }
 
+    pub fn get_thread_by_id(&self, thread_id: &str) -> Result<Option<ThreadRecord>> {
+        self.conn
+            .query_row(
+                "SELECT id, name, avatar, is_group, last_preview, last_ts_ms, unread_count, meta_version, is_pinned, is_muted, dob_md
+                 FROM threads WHERE id = ?1",
+                params![thread_id],
+                |r| {
+                    Ok(ThreadRecord {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        avatar: r.get(2)?,
+                        is_group: r.get::<_, i64>(3)? != 0,
+                        last_preview: r.get(4)?,
+                        last_ts_ms: r.get(5)?,
+                        unread_count: r.get(6)?,
+                        meta_version: r.get(7)?,
+                        is_pinned: r.get::<_, i64>(8)? != 0,
+                        is_muted: r.get::<_, i64>(9)? != 0,
+                        dob_md: r.get(10)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn list_threads(&self, limit: usize) -> Result<Vec<ThreadRecord>> {
+        self.list_threads_including(limit, None)
+    }
+
+    /// List top `limit` threads ordered by pin & recency, guaranteeing that `must_include_id`
+    /// (e.g., My Documents / `send2me_id`) is included when it exists in the DB even if >`limit`.
+    pub fn list_threads_including(
+        &self,
+        limit: usize,
+        must_include_id: Option<&str>,
+    ) -> Result<Vec<ThreadRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, avatar, is_group, last_preview, last_ts_ms, unread_count, meta_version, is_pinned, is_muted
+            "SELECT id, name, avatar, is_group, last_preview, last_ts_ms, unread_count, meta_version, is_pinned, is_muted, dob_md
              FROM threads
              ORDER BY is_pinned DESC, last_ts_ms DESC, name COLLATE NOCASE ASC
              LIMIT ?1",
@@ -212,9 +253,18 @@ impl MessageStore {
                 meta_version: r.get(7)?,
                 is_pinned: r.get::<_, i64>(8)? != 0,
                 is_muted: r.get::<_, i64>(9)? != 0,
+                dob_md: r.get(10)?,
             })
         })?;
-        Ok(rows.filter_map(Result::ok).collect())
+        let mut out: Vec<ThreadRecord> = rows.filter_map(Result::ok).collect();
+        if let Some(req_id) = must_include_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if !out.iter().any(|t| t.id == req_id) {
+                if let Some(extra) = self.get_thread_by_id(req_id)? {
+                    out.push(extra);
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn set_thread_pinned(&self, thread_id: &str, pinned: bool) -> Result<()> {
@@ -1233,6 +1283,118 @@ pub fn format_sidebar_preview(
         Ok(cnt)
     }
 
+    /// Count messages per local day bucket `[(label, start_ms_inclusive, end_ms_exclusive)]`
+    /// using a single indexed scan over `ts_ms`.
+    pub fn count_messages_by_day_ranges(
+        &self,
+        ranges: &[(String, i64, i64)],
+    ) -> Result<Vec<(String, i64)>> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let min_ts = ranges.iter().map(|(_, s, _)| *s).min().unwrap_or(0);
+        let max_ts = ranges.iter().map(|(_, _, e)| *e).max().unwrap_or(0);
+        let mut stmt = self
+            .conn
+            .prepare("SELECT ts_ms FROM messages WHERE ts_ms >= ?1 AND ts_ms < ?2")?;
+        let mut counts = vec![0i64; ranges.len()];
+        let rows = stmt.query_map(params![min_ts, max_ts], |r| r.get::<_, i64>(0))?;
+        for ts in rows.filter_map(Result::ok) {
+            for (idx, (_, start, end)) in ranges.iter().enumerate() {
+                if ts >= *start && ts < *end {
+                    counts[idx] += 1;
+                    break;
+                }
+            }
+        }
+        Ok(ranges
+            .iter()
+            .zip(counts)
+            .map(|((lbl, _, _), cnt)| (lbl.clone(), cnt))
+            .collect())
+    }
+
+    /// List non-group friends whose birthday (`dob_md`) matches `dd_mm` (e.g. `"25/12"`).
+    pub fn list_birthdays_on_md(&self, dd_mm: &str) -> Result<Vec<(String, String, Option<String>)>> {
+        if dd_mm.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, avatar
+             FROM threads
+             WHERE is_group = 0 AND dob_md = ?1
+             ORDER BY name COLLATE NOCASE ASC
+             LIMIT 12",
+        )?;
+        let rows = stmt.query_map(params![dd_mm], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// List recent files/photos/videos across all conversations for the Dashboard.
+    pub fn list_recent_media_files(&self, limit: usize) -> Result<Vec<RecentMediaItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.msg_id, m.thread_id, COALESCE(t.name, m.thread_id),
+                    COALESCE(NULLIF(m.media_filename, ''), NULLIF(m.content, ''), '[Tệp đính kèm]'),
+                    m.msg_type, m.thumb_hash, m.ts_ms
+             FROM messages m
+             LEFT JOIN threads t ON t.id = m.thread_id
+             WHERE m.is_recalled = 0
+               AND (
+                   m.msg_type IN ('share.file', 'chat.photo', 'chat.video.msg', 'chat.gif')
+                   OR m.media_filename IS NOT NULL
+               )
+             ORDER BY m.ts_ms DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(RecentMediaItem {
+                msg_id: r.get(0)?,
+                thread_id: r.get(1)?,
+                thread_name: r.get(2)?,
+                filename: r.get(3)?,
+                msg_type: r.get(4)?,
+                thumb_hash: r.get(5)?,
+                ts_ms: r.get(6)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// List recent ecards, birthday cards, and reminders stored locally for the Dashboard.
+    pub fn list_recent_ecards(&self, limit: usize) -> Result<Vec<RecentEcardItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.msg_id, m.thread_id, COALESCE(t.name, m.thread_id),
+                    m.sender_name, m.content, m.msg_type, m.ts_ms
+             FROM messages m
+             LEFT JOIN threads t ON t.id = m.thread_id
+             WHERE m.is_recalled = 0
+               AND (
+                   m.msg_type LIKE 'chat.ecard%'
+                   OR m.msg_type IN ('chat.birthday', 'chat.reminder')
+               )
+             ORDER BY m.ts_ms DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(RecentEcardItem {
+                msg_id: r.get(0)?,
+                thread_id: r.get(1)?,
+                thread_name: r.get(2)?,
+                sender_name: r.get(3)?,
+                content: r.get(4)?,
+                msg_type: r.get(5)?,
+                ts_ms: r.get(6)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
     /// Return `(uploaded_count, pending_count, uploaded_bytes, pending_bytes)` across `media_blobs`.
     pub fn media_vault_breakdown(&self) -> Result<(i64, i64, i64, i64)> {
         let mut stmt = self.conn.prepare(
@@ -1423,6 +1585,7 @@ mod tests {
                 meta_version: "42".into(),
                 is_pinned: false,
                 is_muted: false,
+                dob_md: String::new(),
             })
             .expect("upsert");
 
@@ -1481,6 +1644,7 @@ mod tests {
                 meta_version: String::new(),
                 is_pinned: false,
                 is_muted: false,
+                dob_md: String::new(),
             })
             .expect("upsert u9");
         store.set_thread_pinned("g1", true).expect("pin");
@@ -1552,6 +1716,7 @@ mod tests {
                 meta_version: String::new(),
                 is_pinned: false,
                 is_muted: false,
+                dob_md: String::new(),
             })
             .expect("thread");
 
@@ -1615,5 +1780,103 @@ mod tests {
         assert_eq!(msgs[0].sender_name, "Bạn");
         assert!(!msgs[1].is_self);
         assert_eq!(msgs[1].sender_id, "7207");
+    }
+
+    #[test]
+    fn dashboard_queries_and_my_documents_inclusion_work() {
+        let store = MessageStore::open_in_memory().expect("open");
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "my_docs_id".into(),
+                name: "My Documents (Cloud của tôi)".into(),
+                avatar: None,
+                is_group: false,
+                last_preview: String::new(),
+                last_ts_ms: 0,
+                unread_count: 0,
+                meta_version: String::new(),
+                is_pinned: false,
+                is_muted: false,
+                dob_md: String::new(),
+            })
+            .expect("docs");
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "friend_bday".into(),
+                name: "Lan".into(),
+                avatar: None,
+                is_group: false,
+                last_preview: "Hi".into(),
+                last_ts_ms: 2_000_000,
+                unread_count: 0,
+                meta_version: String::new(),
+                is_pinned: false,
+                is_muted: false,
+                dob_md: "25/12".into(),
+            })
+            .expect("bday");
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "friend_other".into(),
+                name: "Nam".into(),
+                avatar: None,
+                is_group: false,
+                last_preview: "Hello".into(),
+                last_ts_ms: 3_000_000,
+                unread_count: 0,
+                meta_version: String::new(),
+                is_pinned: false,
+                is_muted: false,
+                dob_md: "01/01".into(),
+            })
+            .expect("other");
+
+        // Even with limit=2, must_include_id guarantees My Documents is returned
+        let list = store
+            .list_threads_including(2, Some("my_docs_id"))
+            .expect("list");
+        assert!(list.iter().any(|t| t.id == "my_docs_id"));
+
+        // Birthday lookup on 25/12
+        let bdays = store.list_birthdays_on_md("25/12").expect("bdays");
+        assert_eq!(bdays.len(), 1);
+        assert_eq!(bdays[0].1, "Lan");
+
+        // 7-day range counter + recent ecards
+        let ecard_msg = MessageRecord {
+            msg_id: "ec1".into(),
+            cli_msg_id: None,
+            thread_id: "friend_bday".into(),
+            sender_id: "friend_bday".into(),
+            sender_name: "Lan".into(),
+            is_self: false,
+            content: "🎂 Sinh nhật: Chúc mừng!".into(),
+            msg_type: "chat.ecard".into(),
+            media_hash: None,
+            media_url: None,
+            media_thumb_url: None,
+            thumb_hash: None,
+            media_filename: None,
+            media_size_bytes: None,
+            reactions_json: None,
+            is_recalled: false,
+            ts_ms: 1_500_000,
+            synced_remote: false,
+        };
+        store
+            .insert_message_with_options(&ecard_msg, false, false)
+            .expect("insert ecard");
+
+        let counts = store
+            .count_messages_by_day_ranges(&[
+                ("D1".into(), 0, 1_000_000),
+                ("D2".into(), 1_000_000, 2_000_000),
+            ])
+            .expect("counts");
+        assert_eq!(counts, vec![("D1".into(), 0), ("D2".into(), 1)]);
+
+        let ecards = store.list_recent_ecards(5).expect("ecards");
+        assert_eq!(ecards.len(), 1);
+        assert_eq!(ecards[0].msg_id, "ec1");
     }
 }

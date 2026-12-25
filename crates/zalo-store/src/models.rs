@@ -19,6 +19,30 @@ pub struct ThreadRecord {
     pub is_pinned: bool,
     #[serde(default)]
     pub is_muted: bool,
+    #[serde(default)]
+    pub dob_md: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentMediaItem {
+    pub msg_id: String,
+    pub thread_id: String,
+    pub thread_name: String,
+    pub filename: String,
+    pub msg_type: String,
+    pub thumb_hash: Option<String>,
+    pub ts_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentEcardItem {
+    pub msg_id: String,
+    pub thread_id: String,
+    pub thread_name: String,
+    pub sender_name: String,
+    pub content: String,
+    pub msg_type: String,
+    pub ts_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

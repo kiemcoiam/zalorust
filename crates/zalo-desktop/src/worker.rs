@@ -13,7 +13,7 @@ use zalo_proto::{
 };
 use zalo_store::{
     decode_rgba, generate_webp_thumbnail, CacheStats, LruMediaCache, MediaBlobMeta, MessageRecord,
-    MessageStore, StoreStats, ThreadRecord,
+    MessageStore, RecentEcardItem, RecentMediaItem, StoreStats, ThreadRecord,
 };
 use zalo_sync::{
     run_loopback_pkce_flow, AnyBlobStore, GoogleDriveBlobStore, LocalDirBlobStore, OAuthProvider,
@@ -220,6 +220,7 @@ pub enum WorkerEvent {
     LoggedIn {
         display_name: String,
         uid: String,
+        send2me_id: String,
     },
     LoggedOut,
     WsStatus(LinkStatus),
@@ -227,6 +228,10 @@ pub enum WorkerEvent {
     MessagesLoaded {
         thread_id: String,
         messages: Vec<MessageRecord>,
+    },
+    ThreadCloudLoading {
+        thread_id: String,
+        loading: bool,
     },
     ThreadMediaLoaded {
         thread_id: String,
@@ -311,6 +316,36 @@ pub enum WorkerEvent {
         vault_uploaded_bytes: i64,
         vault_pending_bytes: i64,
         today_messages: i64,
+        daily_counts_7d: Vec<(String, i64)>,
+        recent_files: Vec<RecentMediaItem>,
+        today_birthdays: Vec<(String, String, Option<String>)>,
+        recent_ecards: Vec<RecentEcardItem>,
+    },
+}
+
+enum BgTaskResult {
+    DirectorySynced {
+        auth_rejected_code: Option<i64>,
+        status: Option<String>,
+        error: Option<String>,
+    },
+    CloudHistoryFetched {
+        thread_id: String,
+        is_group: bool,
+        messages: Vec<zalo_proto::ChatMessage>,
+        is_auto: bool,
+        next_limit: usize,
+        err: Option<String>,
+    },
+    VaultSyncFinished {
+        pushed: usize,
+        pulled: usize,
+        media_archived: usize,
+        err: Option<String>,
+        is_manual: bool,
+    },
+    MediaDrainFinished {
+        uploaded: usize,
     },
 }
 
@@ -384,8 +419,13 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
             let mut phone_sync = PhoneSyncManager::default();
 
             let (dl_done_tx, mut dl_done_rx) = tokio_mpsc::unbounded_channel::<DownloadedMediaJob>();
+            let (bg_tx, mut bg_rx) = tokio_mpsc::unbounded_channel::<BgTaskResult>();
             let dl_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS));
             let mut in_flight_downloads: HashSet<String> = HashSet::new();
+            let mut directory_sync_running = false;
+            let mut vault_sync_running = false;
+            let mut cloud_fetch_in_flight: HashSet<String> = HashSet::new();
+            let mut auto_fetched_threads: HashSet<String> = HashSet::new();
 
             if secure_store::load_session_secure(&mut session, &data_dir).unwrap_or(false)
                 && session.is_logged_in()
@@ -398,6 +438,7 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                         info.display_name.clone()
                     },
                     uid: info.uin.clone(),
+                    send2me_id: info.send2me_id.clone(),
                 });
                 let (rx, crx, fd_tx, wcmd_tx) = start_ws_session(
                     session.clone(),
@@ -434,9 +475,25 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                     }
                 });
 
-                // If local thread directory is empty (e.g. first restore or fresh login), sync immediately
-                if store.list_threads(1).map(|v| v.is_empty()).unwrap_or(true) {
-                    sync_directory(&session, &store, &emit).await;
+                // If local thread directory is empty or My Documents has not been populated yet,
+                // run directory sync asynchronously in the background so UI stays instant.
+                let need_initial_sync = store.list_threads(1).map(|v| v.is_empty()).unwrap_or(true)
+                    || (!info.send2me_id.is_empty()
+                        && store
+                            .get_thread_by_id(&info.send2me_id)
+                            .ok()
+                            .flatten()
+                            .map(|t| t.last_ts_ms == 0)
+                            .unwrap_or(true));
+                if need_initial_sync && !directory_sync_running {
+                    directory_sync_running = true;
+                    spawn_directory_sync(
+                        session.clone(),
+                        data_dir.join("messages.db"),
+                        bg_tx.clone(),
+                        evt_tx.clone(),
+                        repaint_ctx.clone(),
+                    );
                 }
 
                 // Instant zero-network SQLite repair (<50ms): align all 1-1 sent messages to RIGHT
@@ -467,7 +524,7 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                 }
             }
 
-            if let Ok(threads) = store.list_threads(300) {
+            if let Ok(threads) = list_threads_with_cloud(&store, &session) {
                 emit(WorkerEvent::ThreadsLoaded(threads));
             }
             emit_stats(&store, &cache, &emit);
@@ -606,6 +663,7 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                                                 info.display_name.clone()
                                                             },
                                                             uid: info.uin.clone(),
+                                                            send2me_id: info.send2me_id.clone(),
                                                         });
                                                         let (rx, crx, fd_tx, wcmd_tx) = start_ws_session(
                                                             session.clone(),
@@ -635,7 +693,16 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                                                 }
                                                             }
                                                         });
-                                                        sync_directory(&session, &store, &emit).await;
+                                                        if !directory_sync_running {
+                                                            directory_sync_running = true;
+                                                            spawn_directory_sync(
+                                                                session.clone(),
+                                                                data_dir.join("messages.db"),
+                                                                bg_tx.clone(),
+                                                                evt_tx.clone(),
+                                                                repaint_ctx.clone(),
+                                                            );
+                                                        }
                                                         emit_stats(&store, &cache, &emit);
                                                     }
                                                     Err(e) => emit(WorkerEvent::Error(format!("Xác nhận đăng nhập thất bại: {e}"))),
@@ -648,47 +715,133 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                 }
                             }
                             UiCommand::RefreshDirectory => {
-                                sync_directory(&session, &store, &emit).await;
-                                emit_stats(&store, &cache, &emit);
+                                if directory_sync_running {
+                                    emit(WorkerEvent::StatusBanner(
+                                        "Đang đồng bộ danh bạ ở nền...".into(),
+                                    ));
+                                } else {
+                                    directory_sync_running = true;
+                                    spawn_directory_sync(
+                                        session.clone(),
+                                        data_dir.join("messages.db"),
+                                        bg_tx.clone(),
+                                        evt_tx.clone(),
+                                        repaint_ctx.clone(),
+                                    );
+                                }
                             }
                             UiCommand::SelectThread(tid) => {
                                 active_thread = Some(tid.clone());
                                 active_limit = 200;
                                 let _ = store.mark_thread_read(&tid);
-                                if let Ok(msgs) = store.get_messages(&tid, active_limit) {
-                                    if session.is_logged_in() && config.cache.auto_download_images {
-                                        for m in &msgs {
-                                            if (m.media_hash.is_none() && m.media_url.is_some())
-                                                || (m.thumb_hash.is_none() && m.media_thumb_url.is_some())
-                                            {
-                                                maybe_schedule_download(
-                                                    &session,
-                                                    &config,
-                                                    m,
-                                                    &mut in_flight_downloads,
-                                                    &dl_sem,
-                                                    &dl_done_tx,
-                                                );
+                                let mut local_is_empty = false;
+                                match store.get_messages(&tid, active_limit) {
+                                    Ok(msgs) => {
+                                        local_is_empty = msgs.is_empty();
+                                        if session.is_logged_in() && config.cache.auto_download_images {
+                                            for m in &msgs {
+                                                if (m.media_hash.is_none() && m.media_url.is_some())
+                                                    || (m.thumb_hash.is_none() && m.media_thumb_url.is_some())
+                                                {
+                                                    maybe_schedule_download(
+                                                        &session,
+                                                        &config,
+                                                        m,
+                                                        &mut in_flight_downloads,
+                                                        &dl_sem,
+                                                        &dl_done_tx,
+                                                    );
+                                                }
                                             }
                                         }
+                                        emit(WorkerEvent::MessagesLoaded {
+                                            thread_id: tid.clone(),
+                                            messages: msgs,
+                                        });
                                     }
-                                    emit(WorkerEvent::MessagesLoaded {
-                                        thread_id: tid.clone(),
-                                        messages: msgs,
-                                    });
+                                    Err(e) => {
+                                        emit(WorkerEvent::MessagesLoaded {
+                                            thread_id: tid.clone(),
+                                            messages: Vec::new(),
+                                        });
+                                        emit(WorkerEvent::Error(format!(
+                                            "Không đọc được lịch sử cuộc trò chuyện: {e}"
+                                        )));
+                                    }
                                 }
-                                if let Ok(threads) = store.list_threads(300) {
+                                if let Ok(threads) = list_threads_with_cloud(&store, &session) {
                                     emit(WorkerEvent::ThreadsLoaded(threads));
                                 }
                                 emit_stats(&store, &cache, &emit);
-                                // Non-blocking peer online/last-active probe for 1-1 chats
-                                let is_group_tid = store
-                                    .list_threads(2000)
-                                    .ok()
-                                    .and_then(|v| v.into_iter().find(|t| t.id == tid))
-                                    .map(|t| t.is_group)
+
+                                // Fast O(1) lookup by primary key instead of scanning 2000 threads
+                                let thread_meta = store.get_thread_by_id(&tid).ok().flatten();
+                                let is_group_tid =
+                                    thread_meta.as_ref().map(|t| t.is_group).unwrap_or(false);
+                                let is_cloud_self = send2me_id_of(&session)
+                                    .map(|s| s == tid)
                                     .unwrap_or(false);
-                                if !is_group_tid && session.is_logged_in() && tid != session.own_uid() {
+
+                                // Auto-fetch 1 recent cloud page in background if group or My Documents has 0 local msgs
+                                if local_is_empty
+                                    && (is_group_tid || is_cloud_self)
+                                    && session.is_logged_in()
+                                    && !auto_fetched_threads.contains(&tid)
+                                    && !cloud_fetch_in_flight.contains(&tid)
+                                {
+                                    auto_fetched_threads.insert(tid.clone());
+                                    cloud_fetch_in_flight.insert(tid.clone());
+                                    emit(WorkerEvent::ThreadCloudLoading {
+                                        thread_id: tid.clone(),
+                                        loading: true,
+                                    });
+                                    let sess_c = session.clone();
+                                    let tid_c = tid.clone();
+                                    let bg_c = bg_tx.clone();
+                                    let lim_c = active_limit;
+                                    tokio::spawn(async move {
+                                        let page_res = match history::fetch_cloud_messages_page(
+                                            &sess_c,
+                                            &tid_c,
+                                            None,
+                                            false,
+                                            50,
+                                        )
+                                        .await
+                                        {
+                                            Ok(p) if p.messages.is_empty() && p.is_old => {
+                                                history::fetch_cloud_messages_page(
+                                                    &sess_c,
+                                                    &tid_c,
+                                                    p.next_cursor.as_deref(),
+                                                    true,
+                                                    50,
+                                                )
+                                                .await
+                                            }
+                                            other => other,
+                                        };
+                                        let (messages, err) = match page_res {
+                                            Ok(p) => (p.messages, None),
+                                            Err(e) => (Vec::new(), Some(e.to_string())),
+                                        };
+                                        let _ = bg_c.send(BgTaskResult::CloudHistoryFetched {
+                                            thread_id: tid_c,
+                                            is_group: is_group_tid,
+                                            messages,
+                                            is_auto: true,
+                                            next_limit: lim_c,
+                                            err,
+                                        });
+                                    });
+                                }
+
+                                // Non-blocking peer online/last-active probe for 1-1 chats
+                                if !is_group_tid
+                                    && !is_cloud_self
+                                    && session.is_logged_in()
+                                    && tid != session.own_uid()
+                                {
                                     let sess_clone = session.clone();
                                     let tid_clone = tid.clone();
                                     let tx_clone = evt_tx.clone();
@@ -709,20 +862,20 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                             }
                             UiCommand::MarkThreadRead(tid) => {
                                 let _ = store.mark_thread_read(&tid);
-                                if let Ok(threads) = store.list_threads(300) {
+                                if let Ok(threads) = list_threads_with_cloud(&store, &session) {
                                     emit(WorkerEvent::ThreadsLoaded(threads));
                                 }
                                 emit_stats(&store, &cache, &emit);
                             }
                             UiCommand::SetThreadPinned { thread_id, pinned } => {
                                 let _ = store.set_thread_pinned(&thread_id, pinned);
-                                if let Ok(threads) = store.list_threads(300) {
+                                if let Ok(threads) = list_threads_with_cloud(&store, &session) {
                                     emit(WorkerEvent::ThreadsLoaded(threads));
                                 }
                             }
                             UiCommand::SetThreadMuted { thread_id, muted } => {
                                 let _ = store.set_thread_muted(&thread_id, muted);
-                                if let Ok(threads) = store.list_threads(300) {
+                                if let Ok(threads) = list_threads_with_cloud(&store, &session) {
                                     emit(WorkerEvent::ThreadsLoaded(threads));
                                 }
                             }
@@ -741,115 +894,95 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                             } => {
                                 let next_limit = current_limit.saturating_add(200).min(5000);
                                 active_limit = next_limit;
-                                let is_cloud_self = session
-                                    .login
-                                    .as_ref()
-                                    .map(|l| !l.send2me_id.is_empty() && l.send2me_id == thread_id)
+                                let is_cloud_self = send2me_id_of(&session)
+                                    .map(|s| s == thread_id)
                                     .unwrap_or(false);
-                                let mut fetched_remote = 0usize;
 
+                                // Immediately serve any additional local SQLite messages first
+                                if let Ok(list) = store.get_messages(&thread_id, next_limit) {
+                                    emit(WorkerEvent::MessagesLoaded {
+                                        thread_id: thread_id.clone(),
+                                        messages: list,
+                                    });
+                                }
+                                if let Some(ref tx) = ws_cmd_tx {
+                                    let _ = tx.send(WsClientCmd::PullOlder { is_group });
+                                }
+
+                                // Non-blocking background cloud fetch for Groups & My Documents
                                 if (is_group || is_cloud_self) && session.is_logged_in() {
-                                    let oldest_id = store
-                                        .oldest_message_in_thread(&thread_id)
-                                        .ok()
-                                        .flatten()
-                                        .map(|(id, _)| id);
-                                    let has_numeric_oldest = oldest_id
-                                        .as_deref()
-                                        .map(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                                        .unwrap_or(false);
-
-                                    let page_res = if has_numeric_oldest {
-                                        history::fetch_cloud_messages_page(
-                                            &session,
-                                            &thread_id,
-                                            oldest_id.as_deref(),
-                                            true,
-                                            50,
-                                        )
-                                        .await
-                                    } else {
-                                        match history::fetch_cloud_messages_page(
-                                            &session,
-                                            &thread_id,
-                                            None,
-                                            false,
-                                            50,
-                                        )
-                                        .await
-                                        {
-                                            Ok(p) if p.messages.is_empty() && p.is_old => {
+                                    if !cloud_fetch_in_flight.contains(&thread_id) {
+                                        cloud_fetch_in_flight.insert(thread_id.clone());
+                                        emit(WorkerEvent::ThreadCloudLoading {
+                                            thread_id: thread_id.clone(),
+                                            loading: true,
+                                        });
+                                        let oldest_id = store
+                                            .oldest_message_in_thread(&thread_id)
+                                            .ok()
+                                            .flatten()
+                                            .map(|(id, _)| id);
+                                        let has_numeric_oldest = oldest_id
+                                            .as_deref()
+                                            .map(|s| {
+                                                !s.is_empty()
+                                                    && s.bytes().all(|b| b.is_ascii_digit())
+                                            })
+                                            .unwrap_or(false);
+                                        let sess_c = session.clone();
+                                        let tid_c = thread_id.clone();
+                                        let bg_c = bg_tx.clone();
+                                        tokio::spawn(async move {
+                                            let page_res = if has_numeric_oldest {
                                                 history::fetch_cloud_messages_page(
-                                                    &session,
-                                                    &thread_id,
-                                                    p.next_cursor.as_deref(),
+                                                    &sess_c,
+                                                    &tid_c,
+                                                    oldest_id.as_deref(),
                                                     true,
                                                     50,
                                                 )
                                                 .await
-                                            }
-                                            other => other,
-                                        }
-                                    };
-
-                                    if let Ok(page) = page_res {
-                                        for m in page.messages {
-                                            let rec = chat_msg_to_record(m);
-                                            if store
-                                                .insert_message_with_options(&rec, is_group, false)
-                                                .unwrap_or(false)
-                                            {
-                                                fetched_remote += 1;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if let Some(ref tx) = ws_cmd_tx {
-                                    let _ = tx.send(WsClientCmd::PullOlder { is_group });
-                                }
-                                match store.get_messages(&thread_id, next_limit) {
-                                    Ok(list) => {
-                                        let count = list.len();
-                                        if session.is_logged_in() && config.cache.auto_download_images {
-                                            for m in &list {
-                                                if (m.media_hash.is_none() && m.media_url.is_some())
-                                                    || (m.thumb_hash.is_none() && m.media_thumb_url.is_some())
+                                            } else {
+                                                match history::fetch_cloud_messages_page(
+                                                    &sess_c,
+                                                    &tid_c,
+                                                    None,
+                                                    false,
+                                                    50,
+                                                )
+                                                .await
                                                 {
-                                                    maybe_schedule_download(
-                                                        &session,
-                                                        &config,
-                                                        m,
-                                                        &mut in_flight_downloads,
-                                                        &dl_sem,
-                                                        &dl_done_tx,
-                                                    );
+                                                    Ok(p) if p.messages.is_empty() && p.is_old => {
+                                                        history::fetch_cloud_messages_page(
+                                                            &sess_c,
+                                                            &tid_c,
+                                                            p.next_cursor.as_deref(),
+                                                            true,
+                                                            50,
+                                                        )
+                                                        .await
+                                                    }
+                                                    other => other,
                                                 }
-                                            }
-                                        }
-                                        emit(WorkerEvent::MessagesLoaded {
-                                            thread_id,
-                                            messages: list,
+                                            };
+                                            let (messages, err) = match page_res {
+                                                Ok(p) => (p.messages, None),
+                                                Err(e) => (Vec::new(), Some(e.to_string())),
+                                            };
+                                            let _ = bg_c.send(BgTaskResult::CloudHistoryFetched {
+                                                thread_id: tid_c,
+                                                is_group,
+                                                messages,
+                                                is_auto: false,
+                                                next_limit,
+                                                err,
+                                            });
                                         });
-                                        if fetched_remote > 0 {
-                                            if let Ok(threads) = store.list_threads(300) {
-                                                emit(WorkerEvent::ThreadsLoaded(threads));
-                                            }
-                                            emit_stats(&store, &cache, &emit);
-                                            emit(WorkerEvent::StatusBanner(format!(
-                                                "Đã kéo thêm {fetched_remote} tin lịch sử từ Zalo Cloud (đang hiển thị {count} tin)."
-                                            )));
-                                        } else {
-                                            emit(WorkerEvent::StatusBanner(format!(
-                                                "Đã nạp {count} tin từ bộ nhớ máy & gửi lệnh kéo tin cũ qua WebSocket."
-                                            )));
-                                        }
                                     }
-                                    Err(e) => {
-                                        emit(WorkerEvent::Error(format!(
-                                            "Không đọc được lịch sử cục bộ: {e}"
-                                        )));
-                                    }
+                                } else {
+                                    emit(WorkerEvent::StatusBanner(
+                                        "Đã nạp thêm tin cục bộ & gửi lệnh kéo tin cũ qua WebSocket.".into(),
+                                    ));
                                 }
                             }
                             UiCommand::RequestEmojiPng(codepoint) => {
@@ -1782,37 +1915,50 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                     emit(WorkerEvent::Error("Hãy mở khóa E2EE Vault trước khi đồng bộ.".into()));
                                     continue;
                                 };
-                                emit(WorkerEvent::StatusBanner("Đang mã hóa E2EE & đồng bộ tin nhắn + media...".into()));
-                                match run_full_vault_sync(&data_dir, &config, key, &store, &cache).await {
-                                    Ok((pushed, pulled, media_archived)) => {
-                                        last_auto_sync = Instant::now();
-                                        let now_ms = chrono::Utc::now().timestamp_millis();
-                                        emit(WorkerEvent::AutoSyncCompleted {
-                                            pushed,
-                                            pulled,
-                                            media_archived,
-                                            ts_ms: now_ms,
-                                        });
-                                        emit(WorkerEvent::StatusBanner(format!(
-                                            "Đồng bộ E2EE xong: đẩy {pushed} tin, kéo {pulled} tin, archive {media_archived} media."
-                                        )));
-                                        if let Ok(threads) = store.list_threads(300) {
-                                            emit(WorkerEvent::ThreadsLoaded(threads));
+                                if vault_sync_running {
+                                    emit(WorkerEvent::StatusBanner("Đang đồng bộ Kho E2EE ở nền...".into()));
+                                    continue;
+                                }
+                                vault_sync_running = true;
+                                last_auto_sync = Instant::now();
+                                emit(WorkerEvent::StatusBanner("Đang mã hóa E2EE & đồng bộ tin nhắn + media ở nền...".into()));
+                                let dir_c = data_dir.clone();
+                                let cfg_c = config.clone();
+                                let bg_c = bg_tx.clone();
+                                let rt_handle = tokio::runtime::Handle::current();
+                                std::thread::spawn(move || {
+                                    rt_handle.block_on(async move {
+                                        let res = async {
+                                            let bg_store = MessageStore::open(&dir_c.join("messages.db"))?;
+                                            let bg_cache = LruMediaCache::new(
+                                                dir_c.join("media_cache"),
+                                                cfg_c.max_cache_bytes(),
+                                            )?;
+                                            run_full_vault_sync(&dir_c, &cfg_c, key, &bg_store, &bg_cache).await
                                         }
-                                        if pulled > 0 {
-                                            if let Some(ref tid) = active_thread {
-                                                if let Ok(list) = store.get_messages(tid, active_limit) {
-                                                    emit(WorkerEvent::MessagesLoaded {
-                                                        thread_id: tid.clone(),
-                                                        messages: list,
-                                                    });
-                                                }
+                                        .await;
+                                        match res {
+                                            Ok((pushed, pulled, media_archived)) => {
+                                                let _ = bg_c.send(BgTaskResult::VaultSyncFinished {
+                                                    pushed,
+                                                    pulled,
+                                                    media_archived,
+                                                    err: None,
+                                                    is_manual: true,
+                                                });
+                                            }
+                                            Err(e) => {
+                                                let _ = bg_c.send(BgTaskResult::VaultSyncFinished {
+                                                    pushed: 0,
+                                                    pulled: 0,
+                                                    media_archived: 0,
+                                                    err: Some(e.to_string()),
+                                                    is_manual: true,
+                                                });
                                             }
                                         }
-                                        emit_stats(&store, &cache, &emit);
-                                    }
-                                    Err(e) => emit(WorkerEvent::Error(format!("Lỗi đồng bộ E2EE: {e}"))),
-                                }
+                                    });
+                                });
                             }
                             UiCommand::SendTyping {
                                 thread_id,
@@ -2235,15 +2381,46 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                     vault_uploaded_bytes,
                                     vault_pending_bytes,
                                 ) = store.media_vault_breakdown().unwrap_or_default();
-                                let start_of_day_ms = chrono::Local::now()
-                                    .date_naive()
-                                    .and_hms_opt(0, 0, 0)
-                                    .and_then(|dt| dt.and_local_timezone(chrono::Local).single())
-                                    .map(|dt| dt.timestamp_millis())
-                                    .unwrap_or(0);
+                                let today_naive = chrono::Local::now().date_naive();
+                                let day_start_ms = |d: chrono::NaiveDate| -> i64 {
+                                    d.and_hms_opt(0, 0, 0)
+                                        .and_then(|dt| dt.and_local_timezone(chrono::Local).single())
+                                        .map(|dt| dt.timestamp_millis())
+                                        .unwrap_or(0)
+                                };
+                                let start_of_day_ms = day_start_ms(today_naive);
                                 let today_messages = store
                                     .count_messages_since(start_of_day_ms)
                                     .unwrap_or(0);
+                                let mut ranges: Vec<(String, i64, i64)> = Vec::with_capacity(7);
+                                for offset in (0..7).rev() {
+                                    if let Some(d) = today_naive
+                                        .checked_sub_days(chrono::Days::new(offset as u64))
+                                    {
+                                        let next_d = d
+                                            .succ_opt()
+                                            .unwrap_or(d);
+                                        let lbl = if offset == 0 {
+                                            "H.nay".to_string()
+                                        } else {
+                                            d.format("%d/%m").to_string()
+                                        };
+                                        ranges.push((lbl, day_start_ms(d), day_start_ms(next_d)));
+                                    }
+                                }
+                                let daily_counts_7d = store
+                                    .count_messages_by_day_ranges(&ranges)
+                                    .unwrap_or_default();
+                                let today_md = today_naive.format("%d/%m").to_string();
+                                let today_birthdays = store
+                                    .list_birthdays_on_md(&today_md)
+                                    .unwrap_or_default();
+                                let recent_files = store
+                                    .list_recent_media_files(6)
+                                    .unwrap_or_default();
+                                let recent_ecards = store
+                                    .list_recent_ecards(4)
+                                    .unwrap_or_default();
                                 emit(WorkerEvent::DashboardStatsLoaded {
                                     top_threads,
                                     vault_uploaded_media,
@@ -2251,6 +2428,10 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                     vault_uploaded_bytes,
                                     vault_pending_bytes,
                                     today_messages,
+                                    daily_counts_7d,
+                                    recent_files,
+                                    today_birthdays,
+                                    recent_ecards,
                                 });
                                 emit_stats(&store, &cache, &emit);
                             }
@@ -2357,6 +2538,155 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                             }
                         }
                         emit_stats(&store, &cache, &emit);
+                    }
+
+                    Some(bg_res) = bg_rx.recv() => {
+                        match bg_res {
+                            BgTaskResult::DirectorySynced {
+                                auth_rejected_code,
+                                status,
+                                error,
+                            } => {
+                                directory_sync_running = false;
+                                if let Ok(threads) = list_threads_with_cloud(&store, &session) {
+                                    emit(WorkerEvent::ThreadsLoaded(threads));
+                                }
+                                if let Some(code) = auth_rejected_code {
+                                    emit(WorkerEvent::WsStatus(LinkStatus::AuthRejected { code }));
+                                }
+                                if let Some(err) = error {
+                                    emit(WorkerEvent::Error(err));
+                                } else if let Some(st) = status {
+                                    emit(WorkerEvent::StatusBanner(st));
+                                }
+                                emit_stats(&store, &cache, &emit);
+                            }
+                            BgTaskResult::CloudHistoryFetched {
+                                thread_id,
+                                is_group,
+                                messages,
+                                is_auto,
+                                next_limit,
+                                err,
+                            } => {
+                                cloud_fetch_in_flight.remove(&thread_id);
+                                emit(WorkerEvent::ThreadCloudLoading {
+                                    thread_id: thread_id.clone(),
+                                    loading: false,
+                                });
+                                let own_uid = session.own_uid();
+                                let s2m = send2me_id_of(&session).unwrap_or_default();
+                                let mut fetched_remote = 0usize;
+                                for mut m in messages {
+                                    if !is_group && !s2m.is_empty() && (m.thread_id == own_uid || m.thread_id == s2m) {
+                                        m.thread_id = s2m.to_string();
+                                    }
+                                    let rec = chat_msg_to_record(m);
+                                    if store
+                                        .insert_message_with_options(&rec, is_group, false)
+                                        .unwrap_or(false)
+                                    {
+                                        fetched_remote += 1;
+                                    }
+                                }
+                                if active_thread.as_deref() == Some(thread_id.as_str()) {
+                                    if let Ok(list) = store.get_messages(&thread_id, next_limit) {
+                                        let count = list.len();
+                                        if session.is_logged_in() && config.cache.auto_download_images {
+                                            for m in &list {
+                                                if (m.media_hash.is_none() && m.media_url.is_some())
+                                                    || (m.thumb_hash.is_none() && m.media_thumb_url.is_some())
+                                                {
+                                                    maybe_schedule_download(
+                                                        &session,
+                                                        &config,
+                                                        m,
+                                                        &mut in_flight_downloads,
+                                                        &dl_sem,
+                                                        &dl_done_tx,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        emit(WorkerEvent::MessagesLoaded {
+                                            thread_id: thread_id.clone(),
+                                            messages: list,
+                                        });
+                                        if !is_auto {
+                                            if fetched_remote > 0 {
+                                                emit(WorkerEvent::StatusBanner(format!(
+                                                    "Đã kéo thêm {fetched_remote} tin lịch sử từ Zalo Cloud (đang hiển thị {count} tin)."
+                                                )));
+                                            } else if let Some(e) = err {
+                                                emit(WorkerEvent::Error(format!(
+                                                    "Không tải thêm được lịch sử từ Zalo Cloud: {e}"
+                                                )));
+                                            }
+                                        }
+                                    }
+                                }
+                                if fetched_remote > 0 {
+                                    if let Ok(threads) = list_threads_with_cloud(&store, &session) {
+                                        emit(WorkerEvent::ThreadsLoaded(threads));
+                                    }
+                                    emit_stats(&store, &cache, &emit);
+                                }
+                            }
+                            BgTaskResult::VaultSyncFinished {
+                                pushed,
+                                pulled,
+                                media_archived,
+                                err,
+                                is_manual,
+                            } => {
+                                vault_sync_running = false;
+                                if let Some(e) = err {
+                                    if is_manual {
+                                        emit(WorkerEvent::Error(format!("Lỗi đồng bộ E2EE: {e}")));
+                                    } else {
+                                        tracing::warn!("Periodic E2EE auto-sync failed: {e}");
+                                    }
+                                } else {
+                                    let now_ms = chrono::Utc::now().timestamp_millis();
+                                    emit(WorkerEvent::AutoSyncCompleted {
+                                        pushed,
+                                        pulled,
+                                        media_archived,
+                                        ts_ms: now_ms,
+                                    });
+                                    if is_manual {
+                                        emit(WorkerEvent::StatusBanner(format!(
+                                            "Đồng bộ E2EE xong: đẩy {pushed} tin, kéo {pulled} tin, archive {media_archived} media."
+                                        )));
+                                    }
+                                    if pulled > 0 || is_manual {
+                                        if let Ok(threads) = list_threads_with_cloud(&store, &session) {
+                                            emit(WorkerEvent::ThreadsLoaded(threads));
+                                        }
+                                        if pulled > 0 {
+                                            if let Some(ref tid) = active_thread {
+                                                if let Ok(list) = store.get_messages(tid, active_limit) {
+                                                    emit(WorkerEvent::MessagesLoaded {
+                                                        thread_id: tid.clone(),
+                                                        messages: list,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if pushed > 0 || pulled > 0 || media_archived > 0 || is_manual {
+                                        emit_stats(&store, &cache, &emit);
+                                    }
+                                }
+                            }
+                            BgTaskResult::MediaDrainFinished { uploaded } => {
+                                vault_sync_running = false;
+                                if uploaded > 0 {
+                                    tracing::info!("Background Vault Archiver uploaded {uploaded} E2EE blobs");
+                                    emit_stats(&store, &cache, &emit);
+                                }
+                            }
+                        }
                     }
 
                     Some(ev) = async {
@@ -2514,10 +2844,17 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                         }
 
                         let msgs = chat::extract_ws_messages(&ev, &own_uid);
+                        let s2m_id = send2me_id_of(&session).unwrap_or_default().to_string();
                         let mut changed = false;
                         let mut latest_notify: Option<(String, String, String)> = None;
 
-                        for m in msgs {
+                        for mut m in msgs {
+                            if !m.is_group
+                                && !s2m_id.is_empty()
+                                && (m.thread_id == own_uid || m.thread_id == s2m_id)
+                            {
+                                m.thread_id = s2m_id.clone();
+                            }
                             let is_group = m.is_group;
                             let is_live_push = ev.cmd == socket::CMD_PUSH_MSG_1_1
                                 || ev.cmd == socket::CMD_PUSH_MSG_GROUP;
@@ -2553,7 +2890,7 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                         }
 
                         if changed {
-                            if let Ok(threads) = store.list_threads(300) {
+                            if let Ok(threads) = list_threads_with_cloud(&store, &session) {
                                 emit(WorkerEvent::ThreadsLoaded(threads));
                             }
                             if let Some(ref tid) = active_thread {
@@ -2622,57 +2959,73 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                         let Some(key) = vault_key.clone() else {
                             continue;
                         };
+                        if vault_sync_running {
+                            continue;
+                        }
                         let sync_interval = config.sync.auto_sync_interval_secs;
                         if sync_interval > 0
                             && last_auto_sync.elapsed() >= Duration::from_secs(sync_interval)
                         {
                             last_auto_sync = Instant::now();
-                            match run_full_vault_sync(&data_dir, &config, key, &store, &cache).await
-                            {
-                                Ok((pushed, pulled, media_archived)) => {
-                                    let now_ms = chrono::Utc::now().timestamp_millis();
-                                    emit(WorkerEvent::AutoSyncCompleted {
-                                        pushed,
-                                        pulled,
-                                        media_archived,
-                                        ts_ms: now_ms,
-                                    });
-                                    if pulled > 0 {
-                                        if let Ok(threads) = store.list_threads(300) {
-                                            emit(WorkerEvent::ThreadsLoaded(threads));
+                            vault_sync_running = true;
+                            let dir_c = data_dir.clone();
+                            let cfg_c = config.clone();
+                            let bg_c = bg_tx.clone();
+                            let rt_handle = tokio::runtime::Handle::current();
+                            std::thread::spawn(move || {
+                                rt_handle.block_on(async move {
+                                    let res = async {
+                                        let bg_store = MessageStore::open(&dir_c.join("messages.db"))?;
+                                        let bg_cache = LruMediaCache::new(
+                                            dir_c.join("media_cache"),
+                                            cfg_c.max_cache_bytes(),
+                                        )?;
+                                        run_full_vault_sync(&dir_c, &cfg_c, key, &bg_store, &bg_cache).await
+                                    }
+                                    .await;
+                                    match res {
+                                        Ok((pushed, pulled, media_archived)) => {
+                                            let _ = bg_c.send(BgTaskResult::VaultSyncFinished {
+                                                pushed,
+                                                pulled,
+                                                media_archived,
+                                                err: None,
+                                                is_manual: false,
+                                            });
                                         }
-                                        if let Some(ref tid) = active_thread {
-                                            if let Ok(list) = store.get_messages(tid, active_limit) {
-                                                emit(WorkerEvent::MessagesLoaded {
-                                                    thread_id: tid.clone(),
-                                                    messages: list,
-                                                });
-                                            }
+                                        Err(e) => {
+                                            let _ = bg_c.send(BgTaskResult::VaultSyncFinished {
+                                                pushed: 0,
+                                                pulled: 0,
+                                                media_archived: 0,
+                                                err: Some(e.to_string()),
+                                                is_manual: false,
+                                            });
                                         }
                                     }
-                                    if pushed > 0 || pulled > 0 || media_archived > 0 {
-                                        tracing::info!(
-                                            "Auto-Sync E2EE: pushed={pushed}, pulled={pulled}, media={media_archived}"
-                                        );
-                                        emit_stats(&store, &cache, &emit);
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!("Periodic E2EE auto-sync failed: {e}");
-                                }
-                            }
+                                });
+                            });
                         } else if config.sync.auto_archive_media {
-                            if let Ok(n) =
-                                run_media_archive_drain(&data_dir, &config, key, &store, &cache)
+                            vault_sync_running = true;
+                            let dir_c = data_dir.clone();
+                            let cfg_c = config.clone();
+                            let bg_c = bg_tx.clone();
+                            let rt_handle = tokio::runtime::Handle::current();
+                            std::thread::spawn(move || {
+                                rt_handle.block_on(async move {
+                                    let uploaded = async {
+                                        let bg_store = MessageStore::open(&dir_c.join("messages.db"))?;
+                                        let bg_cache = LruMediaCache::new(
+                                            dir_c.join("media_cache"),
+                                            cfg_c.max_cache_bytes(),
+                                        )?;
+                                        run_media_archive_drain(&dir_c, &cfg_c, key, &bg_store, &bg_cache).await
+                                    }
                                     .await
-                            {
-                                if n > 0 {
-                                    tracing::info!(
-                                        "Background Vault Archiver uploaded {n} E2EE blobs"
-                                    );
-                                    emit_stats(&store, &cache, &emit);
-                                }
-                            }
+                                    .unwrap_or(0);
+                                    let _ = bg_c.send(BgTaskResult::MediaDrainFinished { uploaded });
+                                });
+                            });
                         }
                     }
                 }
@@ -2783,10 +3136,57 @@ fn start_ws_session(
     (handle.event_rx, handle.cursor_rx, handle.file_done_tx, handle.cmd_tx)
 }
 
-async fn sync_directory<F: Fn(WorkerEvent)>(session: &Session, store: &MessageStore, emit: &F) {
-    emit(WorkerEvent::StatusBanner(
-        "Đang đồng bộ danh bạ bạn bè, danh sách nhóm (getAllGroups + getGroupInfo)...".into(),
+fn send2me_id_of(session: &Session) -> Option<&str> {
+    session
+        .login
+        .as_ref()
+        .map(|l| l.send2me_id.trim())
+        .filter(|s| !s.is_empty())
+}
+
+fn list_threads_with_cloud(store: &MessageStore, session: &Session) -> anyhow::Result<Vec<ThreadRecord>> {
+    store.list_threads_including(300, send2me_id_of(session))
+}
+
+fn spawn_directory_sync(
+    session: Session,
+    db_path: PathBuf,
+    bg_tx: tokio_mpsc::UnboundedSender<BgTaskResult>,
+    evt_tx: std_mpsc::Sender<WorkerEvent>,
+    repaint_ctx: egui::Context,
+) {
+    let _ = evt_tx.send(WorkerEvent::StatusBanner(
+        "Đang đồng bộ danh bạ bạn bè, nhóm & My Documents ở nền...".into(),
     ));
+    repaint_ctx.request_repaint();
+    let rt_handle = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        rt_handle.block_on(async move {
+            let store = match MessageStore::open(&db_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = bg_tx.send(BgTaskResult::DirectorySynced {
+                        auth_rejected_code: None,
+                        status: None,
+                        error: Some(format!("Không mở được SQLite để đồng bộ danh bạ: {e}")),
+                    });
+                    return;
+                }
+            };
+            let (auth_rejected_code, status, error) = sync_directory_bg(&session, &store).await;
+            let _ = bg_tx.send(BgTaskResult::DirectorySynced {
+                auth_rejected_code,
+                status,
+                error,
+            });
+        });
+    });
+}
+
+async fn sync_directory_bg(
+    session: &Session,
+    store: &MessageStore,
+) -> (Option<i64>, Option<String>, Option<String>) {
     let mut friend_count = 0usize;
     let mut group_total = 0usize;
     let mut group_updated = 0usize;
@@ -2808,6 +3208,7 @@ async fn sync_directory<F: Fn(WorkerEvent)>(session: &Session, store: &MessageSt
                     meta_version: f.meta_version,
                     is_pinned: false,
                     is_muted: false,
+                    dob_md: f.dob_md,
                 });
             }
         }
@@ -2838,6 +3239,7 @@ async fn sync_directory<F: Fn(WorkerEvent)>(session: &Session, store: &MessageSt
                     meta_version: t.meta_version,
                     is_pinned: false,
                     is_muted: false,
+                    dob_md: String::new(),
                 });
             }
         }
@@ -2864,15 +3266,48 @@ async fn sync_directory<F: Fn(WorkerEvent)>(session: &Session, store: &MessageSt
                 meta_version: r.meta_version,
                 is_pinned: false,
                 is_muted: false,
+                dob_md: String::new(),
             });
         }
     }
 
-    // Preload latest messages across up to 100 active 1-1 & group threads (`get-last-msgs`)
+    // Always preload My Documents / Cloud của tôi (`send2me_id`) via the real `isOA=1` cloud endpoint
+    // so it receives its true `last_ts_ms` and `last_preview` and never disappears below top-300!
     let mut preloaded_count = 0usize;
+    if let Some(s2m) = send2me_id_of(session) {
+        let _ = store.upsert_thread(&ThreadRecord {
+            id: s2m.to_string(),
+            name: "My Documents (Cloud của tôi)".into(),
+            avatar: None,
+            is_group: false,
+            last_preview: String::new(),
+            last_ts_ms: 0,
+            unread_count: 0,
+            meta_version: String::new(),
+            is_pinned: false,
+            is_muted: false,
+            dob_md: String::new(),
+        });
+        if let Ok(page) = history::fetch_cloud_messages_page(session, s2m, None, false, 15).await {
+            for mut m in page.messages {
+                m.thread_id = s2m.to_string();
+                let rec = chat_msg_to_record(m);
+                if store
+                    .insert_message_with_options(&rec, false, false)
+                    .unwrap_or(false)
+                {
+                    preloaded_count += 1;
+                }
+            }
+        }
+    }
+
+    // Preload latest messages across up to 100 active 1-1 & group threads (`get-last-msgs`)
+    let s2m_str = send2me_id_of(session).unwrap_or_default();
     if let Ok(all_threads) = store.list_threads(100) {
         let pairs: Vec<(String, bool)> = all_threads
             .iter()
+            .filter(|t| t.id != s2m_str)
             .map(|t| (t.id.clone(), t.is_group))
             .collect();
         if let Ok(last_msgs) = history::preload_last_messages(session, &pairs).await {
@@ -2889,22 +3324,25 @@ async fn sync_directory<F: Fn(WorkerEvent)>(session: &Session, store: &MessageSt
         }
     }
 
-    if let Ok(threads) = store.list_threads(300) {
-        emit(WorkerEvent::ThreadsLoaded(threads));
-    }
-    if let Some(code) = auth_rejected_code {
-        emit(WorkerEvent::WsStatus(LinkStatus::AuthRejected { code }));
-    }
     if !sync_errors.is_empty() {
-        emit(WorkerEvent::Error(format!(
-            "Đồng bộ có cảnh báo ({}): {}",
-            format_args!("{friend_count} bạn, {group_total} nhóm"),
-            sync_errors.join(" | ")
-        )));
+        (
+            auth_rejected_code,
+            None,
+            Some(format!(
+                "Đồng bộ có cảnh báo ({} bạn, {} nhóm): {}",
+                friend_count,
+                group_total,
+                sync_errors.join(" | ")
+            )),
+        )
     } else {
-        emit(WorkerEvent::StatusBanner(format!(
-            "Đã đồng bộ {friend_count} bạn bè, {group_total} nhóm (cập nhật {group_updated}) & nạp {preloaded_count} tin gần nhất."
-        )));
+        (
+            auth_rejected_code,
+            Some(format!(
+                "Đã đồng bộ {friend_count} bạn bè, {group_total} nhóm (cập nhật {group_updated}) & nạp {preloaded_count} tin gần nhất."
+            )),
+            None,
+        )
     }
 }
 
@@ -2924,9 +3362,68 @@ fn maybe_schedule_download(
         || msg.msg_type.contains("photo");
     let is_video = msg.msg_type == "chat.video.msg" || msg.msg_type.contains("video");
     let is_sticker = msg.msg_type == "chat.sticker";
+    let is_ecard = msg.msg_type.starts_with("chat.ecard") || msg.msg_type == "chat.birthday";
     let is_file = msg.msg_type == "share.file"
         || msg.msg_type.contains("file")
         || msg.msg_type == "chat.voice";
+
+    // Case 0: Ecard / Birthday card -> download ONLY lightweight WebP card graphic thumbnail
+    if is_ecard {
+        if msg.thumb_hash.is_some() {
+            return;
+        }
+        let card_img_url = msg
+            .media_thumb_url
+            .clone()
+            .filter(|u| u.starts_with("http"))
+            .or_else(|| {
+                msg.media_url.clone().filter(|u| {
+                    let low = u.to_ascii_lowercase();
+                    low.starts_with("http")
+                        && (low.ends_with(".jpg")
+                            || low.ends_with(".jpeg")
+                            || low.ends_with(".png")
+                            || low.ends_with(".webp")
+                            || low.ends_with(".gif"))
+                })
+            });
+        let Some(thumb_url) = card_img_url else {
+            return;
+        };
+        in_flight.insert(msg.msg_id.clone());
+        let sess = session.clone();
+        let sem = Arc::clone(sem);
+        let tx = tx.clone();
+        let msg_id = msg.msg_id.clone();
+        let thread_id = msg.thread_id.clone();
+        let thumb_px = config.cache.thumb_max_px;
+        let thumb_q = config.cache.thumb_webp_quality;
+        tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else { return };
+            let Ok(raw) = sess.download_trusted_bytes(&thumb_url, 2 * 1024 * 1024).await else {
+                return;
+            };
+            let thumb_webp = tokio::task::spawn_blocking(move || {
+                generate_webp_thumbnail(&raw, thumb_px, thumb_q)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|g| g.webp_bytes);
+            if thumb_webp.is_some() {
+                let _ = tx.send(DownloadedMediaJob {
+                    msg_id,
+                    thread_id,
+                    media_url: thumb_url,
+                    thumb_only: true,
+                    filename: "ecard_thumb.webp".into(),
+                    raw_bytes: None,
+                    thumb_webp,
+                });
+            }
+        });
+        return;
+    }
 
     // Case 1: Video -> download ONLY lightweight thumbnail in background (don't auto-fetch 50MB MP4!)
     if is_video {
