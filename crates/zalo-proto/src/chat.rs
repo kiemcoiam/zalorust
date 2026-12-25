@@ -191,9 +191,12 @@ pub async fn get_friends(session: &Session) -> Result<Vec<ThreadInfo>> {
                 .to_string();
             let avatar = item
                 .get("avatar")
+                .or_else(|| item.get("fullAvt"))
+                .or_else(|| item.get("avt"))
+                .or_else(|| item.get("avatar_240"))
+                .or_else(|| item.get("avatar_120"))
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+                .and_then(normalize_avatar_url);
             let dob_md = extract_dob_md(item);
             Some(ThreadInfo {
                 id,
@@ -227,6 +230,99 @@ pub async fn get_friends(session: &Session) -> Result<Vec<ThreadInfo>> {
     }
 
     Ok(threads)
+}
+
+/// Normalize a Zalo avatar URL: trim whitespace and upgrade legacy `http://` to `https://`.
+pub fn normalize_avatar_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        Some(format!("https://{rest}"))
+    } else if trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else if trimmed.starts_with("//") {
+        Some(format!("https:{trimmed}"))
+    } else {
+        None
+    }
+}
+
+/// Batch-fetch user profiles (displayName, avatar, birthday) via `/api/social/friend/getprofiles/v2`
+/// to backfill avatars and names for non-friend 1-1 chats and group members.
+pub async fn get_user_profiles(session: &Session, uids: &[String]) -> Result<Vec<ThreadInfo>> {
+    if !session.is_logged_in() || uids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<ThreadInfo> = Vec::new();
+    for chunk in uids.chunks(40) {
+        session.pacer.wait_batch().await;
+        let pversion_map: Vec<String> = chunk.iter().map(|u| format!("{u}_0")).collect();
+        let body = obj(&[
+            ("phonebook_version", json!(0)),
+            ("friend_pversion_map", json!(pversion_map)),
+            ("avatar_size", json!(120)),
+            ("language", json!("vi")),
+            ("show_online_status", json!(0)),
+            ("imei", json!(session.imei)),
+        ]);
+        let Ok(enc) = session.encoded_params(&body) else {
+            continue;
+        };
+        let url = format!(
+            "{}/api/social/friend/getprofiles/v2?{}",
+            session.domains.profile,
+            session.common_params()
+        );
+        let Ok(raw) = session.post_form(&url, format!("params={enc}")).await else {
+            continue;
+        };
+        let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+        if let Some(changed) = dec
+            .get("data")
+            .and_then(|d| d.get("changed_profiles").or(Some(d)))
+            .and_then(Value::as_object)
+        {
+            for (raw_uid, pval) in changed {
+                let clean_uid = raw_uid.split('_').next().unwrap_or(raw_uid).trim();
+                if clean_uid.is_empty() || !clean_uid.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let name = pval
+                    .get("displayName")
+                    .or_else(|| pval.get("zaloName"))
+                    .or_else(|| pval.get("username"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                let avatar = pval
+                    .get("avatar")
+                    .or_else(|| pval.get("fullAvt"))
+                    .or_else(|| pval.get("avt"))
+                    .or_else(|| pval.get("avatar_240"))
+                    .or_else(|| pval.get("avatar_120"))
+                    .and_then(Value::as_str)
+                    .and_then(normalize_avatar_url);
+                let dob_md = extract_dob_md(pval);
+                if avatar.is_some() || !name.is_empty() || !dob_md.is_empty() {
+                    out.push(ThreadInfo {
+                        id: clean_uid.to_string(),
+                        name,
+                        avatar,
+                        is_group: false,
+                        last_preview: String::new(),
+                        last_ts_ms: 0,
+                        meta_version: String::new(),
+                        dob_md,
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Send a 1-1 text message (`POST /api/message/sms`).

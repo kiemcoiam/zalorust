@@ -46,6 +46,16 @@ pub struct RecentEcardItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StarredMessageItem {
+    pub msg_id: String,
+    pub thread_id: String,
+    pub thread_name: String,
+    pub sender_name: String,
+    pub content: String,
+    pub ts_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageRecord {
     pub msg_id: String,
     #[serde(default)]

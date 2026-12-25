@@ -191,9 +191,9 @@ pub fn parse_group_info_response(resp: &Value) -> Vec<GroupInfo> {
             .get("fullAvt")
             .or_else(|| info.get("avt"))
             .or_else(|| info.get("avatar"))
+            .or_else(|| info.get("avatar_240"))
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .and_then(crate::chat::normalize_avatar_url);
         let total_member = info
             .get("totalMember")
             .and_then(Value::as_u64)

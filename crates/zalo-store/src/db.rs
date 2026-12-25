@@ -8,7 +8,8 @@ use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{
-    MediaBlobMeta, MessageRecord, RecentEcardItem, RecentMediaItem, StoreStats, ThreadRecord,
+    MediaBlobMeta, MessageRecord, RecentEcardItem, RecentMediaItem, StarredMessageItem, StoreStats,
+    ThreadRecord,
 };
 
 pub struct MessageStore {
@@ -135,6 +136,7 @@ impl MessageStore {
         self.ensure_column("messages", "media_size_bytes", "INTEGER")?;
         self.ensure_column("messages", "reactions_json", "TEXT")?;
         self.ensure_column("messages", "is_recalled", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("messages", "is_starred", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("media_blobs", "thumb_hash", "TEXT")?;
         self.ensure_column("media_blobs", "vault_status", "TEXT NOT NULL DEFAULT 'pending'")?;
         self.ensure_column("media_blobs", "source_url", "TEXT")?;
@@ -143,6 +145,8 @@ impl MessageStore {
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_messages_sender_id
                 ON messages(sender_id);
+             CREATE INDEX IF NOT EXISTS idx_messages_starred
+                ON messages(is_starred, ts_ms DESC) WHERE is_starred = 1;
              CREATE INDEX IF NOT EXISTS idx_media_blobs_vault_status
                 ON media_blobs(vault_status, retry_count, created_ts_ms ASC);
              UPDATE messages
@@ -421,12 +425,157 @@ impl MessageStore {
         Ok(out)
     }
 
+    /// Like `get_group_versions`, but omits groups whose `avatar` is missing so
+    /// `sync_changed_groups` automatically re-fetches their avatar on sync.
+    pub fn get_group_versions_with_avatar(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, meta_version FROM threads
+             WHERE is_group = 1 AND avatar IS NOT NULL AND avatar != ''",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = HashMap::new();
+        for pair in rows.flatten() {
+            out.insert(pair.0, pair.1);
+        }
+        Ok(out)
+    }
+
+    /// Return up to `limit` numeric user IDs (1-1 threads and recent group senders)
+    /// that currently have no avatar URL stored in `threads`, so we can backfill via `getprofiles/v2`.
+    pub fn list_missing_avatar_uids(
+        &self,
+        exclude_uids: &[&str],
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        let push_valid = |out: &mut Vec<String>, uid: String| {
+            let trimmed = uid.trim();
+            if trimmed.is_empty()
+                || trimmed == "0"
+                || !trimmed.bytes().all(|b| b.is_ascii_digit())
+                || exclude_uids.contains(&trimmed)
+                || out.iter().any(|x| x == trimmed)
+            {
+                return;
+            }
+            out.push(trimmed.to_string());
+        };
+
+        // 1. Active 1-1 threads missing avatar
+        let mut stmt1 = self.conn.prepare(
+            "SELECT id FROM threads
+             WHERE is_group = 0 AND (avatar IS NULL OR avatar = '')
+             ORDER BY last_ts_ms DESC
+             LIMIT ?1",
+        )?;
+        for id in stmt1
+            .query_map(params![limit as i64], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+        {
+            push_valid(&mut out, id);
+            if out.len() >= limit {
+                return Ok(out);
+            }
+        }
+
+        // 2. Recent non-self message senders (e.g. group members) not in threads or missing avatar
+        let remaining = limit.saturating_sub(out.len());
+        if remaining > 0 {
+            let mut stmt2 = self.conn.prepare(
+                "SELECT m.sender_id
+                 FROM messages m
+                 LEFT JOIN threads t ON t.id = m.sender_id
+                 WHERE m.is_self = 0
+                   AND m.sender_id != ''
+                   AND (t.id IS NULL OR t.avatar IS NULL OR t.avatar = '')
+                 GROUP BY m.sender_id
+                 ORDER BY MAX(m.ts_ms) DESC
+                 LIMIT ?1",
+            )?;
+            for id in stmt2
+                .query_map(params![remaining as i64], |r| r.get::<_, String>(0))?
+                .filter_map(Result::ok)
+            {
+                push_valid(&mut out, id);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// List all stored friends and groups (up to `limit`) ordered alphabetically for the Contacts directory.
+    pub fn list_all_contacts(&self, limit: usize) -> Result<Vec<ThreadRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, avatar, is_group, last_preview, last_ts_ms, unread_count, meta_version, is_pinned, is_muted, dob_md
+             FROM threads
+             ORDER BY is_group ASC, name COLLATE NOCASE ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(ThreadRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                avatar: r.get(2)?,
+                is_group: r.get::<_, i64>(3)? != 0,
+                last_preview: r.get(4)?,
+                last_ts_ms: r.get(5)?,
+                unread_count: r.get(6)?,
+                meta_version: r.get(7)?,
+                is_pinned: r.get::<_, i64>(8)? != 0,
+                is_muted: r.get::<_, i64>(9)? != 0,
+                dob_md: r.get(10)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
     pub fn mark_thread_read(&self, thread_id: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE threads SET unread_count = 0 WHERE id = ?1",
             params![thread_id],
         )?;
         Ok(())
+    }
+
+    pub fn mark_thread_unread(&self, thread_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET unread_count = MAX(unread_count, 1) WHERE id = ?1",
+            params![thread_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_message_starred(&self, msg_id: &str, starred: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET is_starred = ?2 WHERE msg_id = ?1",
+            params![msg_id, starred as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_starred_messages(&self, limit: usize) -> Result<Vec<StarredMessageItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.msg_id, m.thread_id, COALESCE(t.name, m.thread_id),
+                    m.sender_name, m.content, m.ts_ms
+             FROM messages m
+             LEFT JOIN threads t ON t.id = m.thread_id
+             WHERE m.is_starred = 1 AND m.is_recalled = 0
+             ORDER BY m.ts_ms DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(StarredMessageItem {
+                msg_id: r.get(0)?,
+                thread_id: r.get(1)?,
+                thread_name: r.get(2)?,
+                sender_name: r.get(3)?,
+                content: r.get(4)?,
+                ts_ms: r.get(5)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
     }
 
     pub fn total_unread_count(&self) -> Result<i64> {
@@ -2176,5 +2325,81 @@ mod tests {
         assert_eq!(msgs2.len(), 2);
         assert_eq!(msgs2[1].msg_id, "7491829999");
         assert_eq!(msgs2[1].thumb_hash.as_deref(), Some("hash_thumb_2"));
+    }
+
+    #[test]
+    fn contacts_missing_avatars_mark_unread_and_starred_work() {
+        let store = MessageStore::open_in_memory().expect("open");
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "1001".into(),
+                name: "An".into(),
+                avatar: None,
+                is_group: false,
+                last_preview: "hi".into(),
+                last_ts_ms: 100,
+                unread_count: 0,
+                meta_version: String::new(),
+                is_pinned: false,
+                is_muted: false,
+                dob_md: "25/12".into(),
+            })
+            .expect("u1");
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "9001".into(),
+                name: "Nhóm Kho".into(),
+                avatar: None,
+                is_group: true,
+                last_preview: String::new(),
+                last_ts_ms: 200,
+                unread_count: 0,
+                meta_version: "5".into(),
+                is_pinned: false,
+                is_muted: false,
+                dob_md: String::new(),
+            })
+            .expect("g1");
+
+        // Group with missing avatar is omitted from get_group_versions_with_avatar so it re-syncs
+        assert!(store.get_group_versions_with_avatar().expect("gv").is_empty());
+
+        let missing = store.list_missing_avatar_uids(&["9999"], 10).expect("miss");
+        assert_eq!(missing, vec!["1001"]);
+
+        let contacts = store.list_all_contacts(100).expect("contacts");
+        assert_eq!(contacts.len(), 2);
+        assert_eq!(contacts[0].name, "An");
+        assert_eq!(contacts[1].name, "Nhóm Kho");
+
+        store.mark_thread_unread("1001").expect("mark unread");
+        assert_eq!(store.get_thread_by_id("1001").expect("get").unwrap().unread_count, 1);
+
+        let m = MessageRecord {
+            msg_id: "m_star".into(),
+            cli_msg_id: None,
+            thread_id: "1001".into(),
+            sender_id: "1001".into(),
+            sender_name: "An".into(),
+            is_self: false,
+            content: "Kiểm hàng về kho".into(),
+            msg_type: "webchat".into(),
+            media_hash: None,
+            media_url: None,
+            media_thumb_url: None,
+            thumb_hash: None,
+            media_filename: None,
+            media_size_bytes: None,
+            reactions_json: None,
+            is_recalled: false,
+            ts_ms: 500,
+            synced_remote: false,
+        };
+        store.insert_message_with_options(&m, false, false).expect("ins");
+        store.set_message_starred("m_star", true).expect("star");
+        let starred = store.list_starred_messages(10).expect("list star");
+        assert_eq!(starred.len(), 1);
+        assert_eq!(starred[0].msg_id, "m_star");
+        assert_eq!(starred[0].thread_name, "An");
     }
 }

@@ -13,7 +13,7 @@ use zalo_proto::{
 };
 use zalo_store::{
     decode_rgba, generate_webp_thumbnail, CacheStats, LruMediaCache, MediaBlobMeta, MessageRecord,
-    MessageStore, RecentEcardItem, RecentMediaItem, StoreStats, ThreadRecord,
+    MessageStore, RecentEcardItem, RecentMediaItem, StarredMessageItem, StoreStats, ThreadRecord,
 };
 use zalo_sync::{
     run_loopback_pkce_flow, AnyBlobStore, GoogleDriveBlobStore, LocalDirBlobStore, OAuthProvider,
@@ -39,6 +39,12 @@ pub enum UiCommand {
     RefreshDirectory,
     SelectThread(String),
     MarkThreadRead(String),
+    MarkThreadUnread(String),
+    LoadContacts,
+    SetMessageStarred {
+        msg_id: String,
+        starred: bool,
+    },
     SetThreadPinned {
         thread_id: String,
         pinned: bool,
@@ -261,6 +267,9 @@ pub enum WorkerEvent {
         height: u32,
         rgba: Vec<u8>,
     },
+    AvatarFailed(String),
+    ContactsLoaded(Vec<ThreadRecord>),
+    StarredMessagesLoaded(Vec<StarredMessageItem>),
     FullImageDecoded {
         width: u32,
         height: u32,
@@ -526,6 +535,12 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
 
             if let Ok(threads) = list_threads_with_cloud(&store, &session) {
                 emit(WorkerEvent::ThreadsLoaded(threads));
+            }
+            if let Ok(contacts) = store.list_all_contacts(5000) {
+                emit(WorkerEvent::ContactsLoaded(contacts));
+            }
+            if let Ok(starred) = store.list_starred_messages(50) {
+                emit(WorkerEvent::StarredMessagesLoaded(starred));
             }
             emit_stats(&store, &cache, &emit);
 
@@ -866,6 +881,29 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                     emit(WorkerEvent::ThreadsLoaded(threads));
                                 }
                                 emit_stats(&store, &cache, &emit);
+                            }
+                            UiCommand::MarkThreadUnread(tid) => {
+                                let _ = store.mark_thread_unread(&tid);
+                                if let Ok(threads) = list_threads_with_cloud(&store, &session) {
+                                    emit(WorkerEvent::ThreadsLoaded(threads));
+                                }
+                                emit_stats(&store, &cache, &emit);
+                            }
+                            UiCommand::LoadContacts => {
+                                if let Ok(contacts) = store.list_all_contacts(5000) {
+                                    emit(WorkerEvent::ContactsLoaded(contacts));
+                                }
+                            }
+                            UiCommand::SetMessageStarred { msg_id, starred } => {
+                                let _ = store.set_message_starred(&msg_id, starred);
+                                if let Ok(starred_list) = store.list_starred_messages(50) {
+                                    emit(WorkerEvent::StarredMessagesLoaded(starred_list));
+                                }
+                                emit(WorkerEvent::StatusBanner(if starred {
+                                    "⭐ Đã lưu tin nhắn vào danh sách Việc cần làm trên Dashboard.".into()
+                                } else {
+                                    "Đã bỏ lưu khỏi danh sách Việc cần làm.".into()
+                                }));
                             }
                             UiCommand::SetThreadPinned { thread_id, pinned } => {
                                 let _ = store.set_thread_pinned(&thread_id, pinned);
@@ -1709,6 +1747,10 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                 });
                             }
                             UiCommand::RequestAvatar { id, url } => {
+                                let Some(norm_url) = chat::normalize_avatar_url(&url) else {
+                                    emit(WorkerEvent::AvatarFailed(id));
+                                    continue;
+                                };
                                 let sess_clone = session.clone();
                                 let cache_clone = cache.clone();
                                 let sem_clone = Arc::clone(&dl_sem);
@@ -1716,14 +1758,15 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                 let ctx_clone = repaint_ctx.clone();
                                 tokio::spawn(async move {
                                     let Ok(_permit) = sem_clone.acquire_owned().await else {
+                                        let _ = tx_clone.send(WorkerEvent::AvatarFailed(id));
                                         return;
                                     };
-                                    let key_hash = blake3::hash(url.as_bytes()).to_hex().to_string();
+                                    let key_hash = blake3::hash(norm_url.as_bytes()).to_hex().to_string();
                                     let cached = cache_clone.get_thumb_bytes(&key_hash).ok().flatten();
                                     let raw = match cached {
                                         Some(b) => Some(b),
                                         None => {
-                                            match sess_clone.download_trusted_bytes(&url, 512 * 1024).await {
+                                            match sess_clone.download_trusted_bytes(&norm_url, 2 * 1024 * 1024).await {
                                                 Ok(b) => {
                                                     if let Ok(thumb) = generate_webp_thumbnail(&b, 80, 75.0) {
                                                         let path = cache_clone.path_for_thumb(&key_hash);
@@ -1736,23 +1779,31 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                                         Some(b)
                                                     }
                                                 }
-                                                Err(_) => None,
+                                                Err(e) => {
+                                                    tracing::debug!("Avatar download failed for {id} ({norm_url}): {e}");
+                                                    None
+                                                }
                                             }
                                         }
                                     };
+                                    let mut sent = false;
                                     if let Some(bytes) = raw {
                                         if let Ok(Ok((w, h, rgba))) =
                                             tokio::task::spawn_blocking(move || decode_rgba(&bytes)).await
                                         {
                                             let _ = tx_clone.send(WorkerEvent::AvatarDecoded {
-                                                id,
+                                                id: id.clone(),
                                                 width: w,
                                                 height: h,
                                                 rgba,
                                             });
-                                            ctx_clone.request_repaint();
+                                            sent = true;
                                         }
                                     }
+                                    if !sent {
+                                        let _ = tx_clone.send(WorkerEvent::AvatarFailed(id));
+                                    }
+                                    ctx_clone.request_repaint();
                                 });
                             }
                             UiCommand::RequestFullImage { media_hash, fallback_url } => {
@@ -2557,6 +2608,9 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                 if let Ok(threads) = list_threads_with_cloud(&store, &session) {
                                     emit(WorkerEvent::ThreadsLoaded(threads));
                                 }
+                                if let Ok(contacts) = store.list_all_contacts(5000) {
+                                    emit(WorkerEvent::ContactsLoaded(contacts));
+                                }
                                 if let Some(code) = auth_rejected_code {
                                     emit(WorkerEvent::WsStatus(LinkStatus::AuthRejected { code }));
                                 }
@@ -3227,7 +3281,8 @@ async fn sync_directory_bg(
         }
     }
 
-    let known_versions: HashMap<String, String> = store.get_group_versions().unwrap_or_default();
+    let known_versions: HashMap<String, String> =
+        store.get_group_versions_with_avatar().unwrap_or_default();
     match group::sync_changed_groups(session, &known_versions).await {
         Ok((total, updated)) => {
             group_total = total;
@@ -3274,6 +3329,31 @@ async fn sync_directory_bg(
                 is_muted: false,
                 dob_md: String::new(),
             });
+        }
+    }
+
+    // Backfill avatars, names, and birthdays for non-friend 1-1 chats & active group members
+    let own_uid = session.own_uid();
+    let s2m_str = send2me_id_of(session).unwrap_or_default();
+    if let Ok(missing_uids) = store.list_missing_avatar_uids(&[&own_uid, s2m_str], 80) {
+        if !missing_uids.is_empty() {
+            if let Ok(profiles) = chat::get_user_profiles(session, &missing_uids).await {
+                for prof in profiles {
+                    let _ = store.upsert_thread(&ThreadRecord {
+                        id: prof.id,
+                        name: prof.name,
+                        avatar: prof.avatar,
+                        is_group: false,
+                        last_preview: String::new(),
+                        last_ts_ms: 0,
+                        unread_count: 0,
+                        meta_version: String::new(),
+                        is_pinned: false,
+                        is_muted: false,
+                        dob_md: prof.dob_md,
+                    });
+                }
+            }
         }
     }
 

@@ -9,7 +9,8 @@ pub mod thumbnail;
 pub use db::{fold_vietnamese, MessageStore};
 pub use media_cache::{CacheStats, LruMediaCache};
 pub use models::{
-    MediaBlobMeta, MessageRecord, RecentEcardItem, RecentMediaItem, StoreStats, ThreadRecord,
+    MediaBlobMeta, MessageRecord, RecentEcardItem, RecentMediaItem, StarredMessageItem, StoreStats,
+    ThreadRecord,
 };
 pub use thumbnail::{
     convert_image_to_webp, decode_rgba, encode_png_from_rgba, generate_webp_thumbnail,
