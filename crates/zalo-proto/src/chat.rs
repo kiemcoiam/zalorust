@@ -8,9 +8,24 @@ use serde_json::{json, Value};
 
 use crate::session::{obj, value_as_string, Session, SessionError};
 use crate::socket::{
-    WsEvent, CMD_CTRL_ACTION, CMD_CTRL_PULL_CTRL, CMD_FILE_DONE, CMD_PULL_MSG_GROUP,
-    CMD_PUSH_MSG_GROUP,
+    WsEvent, CMD_CTRL_ACTION, CMD_CTRL_PULL_CTRL, CMD_DELIVERED_1_1, CMD_DELIVERED_GROUP,
+    CMD_FILE_DONE, CMD_PULL_MSG_GROUP, CMD_PUSH_MSG_GROUP, CMD_SEEN_1_1, CMD_SEEN_GROUP,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeenSyncEvent {
+    MarkRead { thread_id: String, is_group: bool },
+    MarkUnread { thread_id: String, is_group: bool },
+}
+
+#[derive(Debug, Clone)]
+pub struct SeenMsgTarget {
+    pub msg_id: String,
+    pub cli_msg_id: String,
+    pub sender_id: String,
+    pub msg_type: String,
+    pub ts_ms: i64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypingEvent {
@@ -1025,6 +1040,297 @@ pub async fn send_typing_indicator(
     let dec = session.maybe_decrypt(raw, session.session_key_bytes());
     check_decrypted_error(&dec)?;
     Ok(dec)
+}
+
+/// Build the `msgInfos` JSON string expected by Zalo's `/api/message/seenv2` and `/api/group/seenv2`.
+pub fn build_seen_msg_infos_json(
+    thread_id: &str,
+    is_group: bool,
+    targets: &[SeenMsgTarget],
+) -> String {
+    let data: Vec<Value> = targets
+        .iter()
+        .map(|t| {
+            let mt_code: Value = match t.msg_type.as_str() {
+                "webchat" => json!("1"),
+                other if !other.is_empty() => json!(other),
+                _ => json!("1"),
+            };
+            json!({
+                "cmi": t.cli_msg_id,
+                "gmi": t.msg_id,
+                "si": t.sender_id,
+                "di": "0",
+                "mt": mt_code,
+                "st": -1,
+                "at": -1,
+                "cmd": -1,
+                "ts": t.ts_ms,
+            })
+        })
+        .collect();
+    if is_group {
+        json!({
+            "data": data,
+            "grid": thread_id,
+        })
+        .to_string()
+    } else {
+        json!({
+            "data": data,
+            "senderId": thread_id,
+        })
+        .to_string()
+    }
+}
+
+/// Send read receipt (`seenv2`) to Zalo so reading a conversation on Desktop immediately
+/// clears the unread badge on iPhone / other devices.
+pub async fn send_seen_event(
+    session: &Session,
+    thread_id: &str,
+    is_group: bool,
+    targets: &[SeenMsgTarget],
+) -> Result<Value> {
+    if !session.is_logged_in() || targets.is_empty() {
+        return Ok(Value::Null);
+    }
+    let clean_tid = thread_id
+        .trim()
+        .trim_start_matches("group_")
+        .trim_start_matches('g')
+        .trim_start_matches('G');
+    if clean_tid.is_empty() || !clean_tid.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(Value::Null);
+    }
+    let msg_infos = build_seen_msg_infos_json(clean_tid, is_group, targets);
+    let body = obj(&[
+        ("msgInfos", json!(msg_infos)),
+        ("imei", json!(session.imei)),
+    ]);
+    let enc = session.encoded_params(&body)?;
+    let url = if is_group {
+        format!(
+            "{}/api/group/seenv2?{}&nretry=0",
+            session.domains.group,
+            session.common_params()
+        )
+    } else {
+        format!(
+            "{}/api/message/seenv2?{}&nretry=0",
+            session.domains.chat,
+            session.common_params()
+        )
+    };
+    let raw = session.post_form(&url, format!("params={enc}")).await?;
+    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+    check_decrypted_error(&dec)?;
+    Ok(dec)
+}
+
+/// Extract 2-way read/unread sync events pushed over WebSocket when the user reads or
+/// marks unread a conversation on iPhone or another logged-in Zalo client.
+///
+/// Covers:
+/// - `cmd 504` / `502` (1-1 seen sync)
+/// - `cmd 524` / `522` (group seen sync, checking `seenUids` / `uidFrom` == `own_uid`)
+/// - `cmd 601` / `602` / `603` control frames (`act_type` containing `seen`, `read`, `unread`)
+pub fn extract_ws_seen_sync(ev: &WsEvent, own_uid: &str) -> Vec<SeenSyncEvent> {
+    let mut out: Vec<SeenSyncEvent> = Vec::new();
+    let root = ev.payload.get("data").unwrap_or(&ev.payload);
+
+    let clean_id = |raw: &str| -> String {
+        raw.trim()
+            .trim_start_matches("group_")
+            .trim_start_matches('g')
+            .trim_start_matches('G')
+            .to_string()
+    };
+
+    let push_unique = |out: &mut Vec<SeenSyncEvent>, item: SeenSyncEvent| {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    };
+
+    // Helper: inspect a seen entry object from cmd 504/524/502/522
+    let inspect_seen_obj = |obj: &Value, is_group: bool, sub_cmd: u8, out: &mut Vec<SeenSyncEvent>| {
+        let parsed_owned: Value;
+        let d = if let Some(s) = obj.as_str() {
+            match serde_json::from_str::<Value>(s) {
+                Ok(v) => {
+                    parsed_owned = v;
+                    &parsed_owned
+                }
+                Err(_) => return,
+            }
+        } else {
+            obj
+        };
+
+        let id_to = d
+            .get("idTo")
+            .or_else(|| d.get("grid"))
+            .or_else(|| d.get("groupId"))
+            .or_else(|| d.get("threadId"))
+            .or_else(|| d.get("convId"))
+            .and_then(value_as_string)
+            .map(|s| clean_id(&s))
+            .unwrap_or_default();
+        let uid_from = d
+            .get("uidFrom")
+            .or_else(|| d.get("fromUid"))
+            .or_else(|| d.get("senderId"))
+            .and_then(value_as_string)
+            .unwrap_or_default();
+
+        let seen_uids_contains_own = d
+            .get("seenUids")
+            .or_else(|| d.get("uids"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                !own_uid.is_empty()
+                    && arr
+                        .iter()
+                        .filter_map(value_as_string)
+                        .any(|u| u == own_uid || u == "0")
+            });
+
+        let is_own_seen = seen_uids_contains_own
+            || uid_from == "0"
+            || (!own_uid.is_empty() && uid_from == own_uid)
+            || d.get("isSelf").and_then(Value::as_bool).unwrap_or(false)
+            || (sub_cmd == 1 && !id_to.is_empty() && id_to != own_uid && uid_from.is_empty());
+
+        if is_own_seen && !id_to.is_empty() && id_to != "0" && id_to != own_uid {
+            push_unique(
+                out,
+                SeenSyncEvent::MarkRead {
+                    thread_id: id_to,
+                    is_group,
+                },
+            );
+        }
+    };
+
+    if matches!(
+        ev.cmd,
+        CMD_SEEN_1_1 | CMD_DELIVERED_1_1 | CMD_SEEN_GROUP | CMD_DELIVERED_GROUP
+    ) {
+        let is_group = matches!(ev.cmd, CMD_SEEN_GROUP | CMD_DELIVERED_GROUP);
+        let mut items: Vec<&Value> = Vec::new();
+        for key in ["seenMsgs", "seens", "seen", "msgs", "data"] {
+            if let Some(v) = root.get(key) {
+                if let Some(arr) = v.as_array() {
+                    items.extend(arr.iter());
+                } else if v.is_object() || v.is_string() {
+                    items.push(v);
+                }
+            }
+        }
+        if items.is_empty() {
+            if let Some(arr) = root.as_array() {
+                items.extend(arr.iter());
+            } else {
+                items.push(root);
+            }
+        }
+        for item in items {
+            inspect_seen_obj(item, is_group, ev.sub_cmd, &mut out);
+        }
+        return out;
+    }
+
+    if matches!(ev.cmd, CMD_FILE_DONE | CMD_CTRL_ACTION | CMD_CTRL_PULL_CTRL) {
+        let mut candidates: Vec<&Value> = Vec::new();
+        if let Some(arr) = root.get("controls").and_then(Value::as_array) {
+            candidates.extend(arr.iter());
+        } else if let Some(arr) = root.as_array() {
+            for item in arr {
+                if let Some(sub) = item.get("controls").and_then(Value::as_array) {
+                    candidates.extend(sub.iter());
+                } else {
+                    candidates.push(item);
+                }
+            }
+        } else {
+            candidates.push(root);
+        }
+
+        for item in candidates {
+            let c = item.get("content").unwrap_or(item);
+            let act_type = c
+                .get("act_type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let act = c
+                .get("act")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let combined = format!("{act_type}:{act}");
+            let is_unread_act = combined.contains("unread");
+            let is_seen_act = !is_unread_act
+                && (combined.contains("seen") || combined.contains("mark_read") || combined.contains("read_msg"));
+            if !is_seen_act && !is_unread_act {
+                continue;
+            }
+
+            let raw_data = c.get("data").unwrap_or(c);
+            let parsed_owned: Value;
+            let d = if let Some(s) = raw_data.as_str() {
+                match serde_json::from_str::<Value>(s) {
+                    Ok(v) => {
+                        parsed_owned = v;
+                        &parsed_owned
+                    }
+                    Err(_) => continue,
+                }
+            } else {
+                raw_data
+            };
+
+            let is_group = combined.contains("group")
+                || d.get("grid").is_some()
+                || d.get("groupId").is_some()
+                || d.get("type").and_then(Value::as_i64) == Some(1);
+
+            let tid = d
+                .get("grid")
+                .or_else(|| d.get("groupId"))
+                .or_else(|| d.get("idTo"))
+                .or_else(|| d.get("threadId"))
+                .or_else(|| d.get("convId"))
+                .or_else(|| d.get("uid"))
+                .or_else(|| d.get("id"))
+                .and_then(value_as_string)
+                .map(|s| clean_id(&s))
+                .unwrap_or_default();
+
+            if !tid.is_empty() && tid != "0" && tid != own_uid {
+                let mark_unread = is_unread_act
+                    && d.get("isUnread")
+                        .and_then(Value::as_bool)
+                        .or_else(|| d.get("unread").and_then(Value::as_i64).map(|n| n > 0))
+                        .unwrap_or(true);
+                let ev_item = if mark_unread {
+                    SeenSyncEvent::MarkUnread {
+                        thread_id: tid,
+                        is_group,
+                    }
+                } else {
+                    SeenSyncEvent::MarkRead {
+                        thread_id: tid,
+                        is_group,
+                    }
+                };
+                push_unique(&mut out, ev_item);
+            }
+        }
+    }
+
+    out
 }
 
 /// Parse real-time typing notifications (`act_type: "typing"` or `act: "typing"`) from
@@ -2478,5 +2784,114 @@ mod tests {
         // 2000-12-25 00:00:00 UTC+7 = 2000-12-24 17:00:00 UTC = 977677200
         assert_eq!(extract_dob_md(&json!({"dob": 977677200})), "25/12");
         assert_eq!(extract_dob_md(&json!({"dob": 0})), "");
+    }
+
+    #[test]
+    fn builds_seen_payload_and_extracts_ws_seen_sync_from_iphone() {
+        let payload_dm = build_seen_msg_infos_json(
+            "222",
+            false,
+            &[SeenMsgTarget {
+                msg_id: "7001".into(),
+                cli_msg_id: "8001".into(),
+                sender_id: "222".into(),
+                msg_type: "webchat".into(),
+                ts_ms: 1_700_000_000_000,
+            }],
+        );
+        let parsed_dm: Value = serde_json::from_str(&payload_dm).expect("json");
+        assert_eq!(parsed_dm["senderId"], "222");
+        assert_eq!(parsed_dm["data"][0]["gmi"], "7001");
+        assert_eq!(parsed_dm["data"][0]["cmi"], "8001");
+
+        let payload_grp = build_seen_msg_infos_json(
+            "999001",
+            true,
+            &[SeenMsgTarget {
+                msg_id: "7002".into(),
+                cli_msg_id: "8002".into(),
+                sender_id: "333".into(),
+                msg_type: "webchat".into(),
+                ts_ms: 1_700_000_000_500,
+            }],
+        );
+        let parsed_grp: Value = serde_json::from_str(&payload_grp).expect("json");
+        assert_eq!(parsed_grp["grid"], "999001");
+
+        // Group seen from iPhone (seenUids includes own_uid "111")
+        let grp_ev = WsEvent {
+            cmd: CMD_SEEN_GROUP,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "seenMsgs": [{
+                        "idTo": "999001",
+                        "seenUids": ["111", "333"]
+                    }]
+                }
+            }),
+        };
+        assert_eq!(
+            extract_ws_seen_sync(&grp_ev, "111"),
+            vec![SeenSyncEvent::MarkRead {
+                thread_id: "999001".into(),
+                is_group: true
+            }]
+        );
+
+        // Peer "222" seeing MY message (uidFrom="222", idTo="111") must NOT emit own MarkRead
+        let peer_saw_mine = WsEvent {
+            cmd: CMD_SEEN_1_1,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "seenMsgs": [{
+                        "uidFrom": "222",
+                        "idTo": "111"
+                    }]
+                }
+            }),
+        };
+        assert!(extract_ws_seen_sync(&peer_saw_mine, "111").is_empty());
+
+        // Control event from iPhone marking thread read & unread
+        let ctrl_ev = WsEvent {
+            cmd: CMD_CTRL_ACTION,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "controls": [
+                        {
+                            "content": {
+                                "act_type": "seen_msg",
+                                "data": "{\"idTo\":\"222\"}"
+                            }
+                        },
+                        {
+                            "content": {
+                                "act_type": "mark_unread",
+                                "data": "{\"grid\":\"999002\",\"isUnread\":true}"
+                            }
+                        }
+                    ]
+                }
+            }),
+        };
+        assert_eq!(
+            extract_ws_seen_sync(&ctrl_ev, "111"),
+            vec![
+                SeenSyncEvent::MarkRead {
+                    thread_id: "222".into(),
+                    is_group: false
+                },
+                SeenSyncEvent::MarkUnread {
+                    thread_id: "999002".into(),
+                    is_group: true
+                },
+            ]
+        );
     }
 }

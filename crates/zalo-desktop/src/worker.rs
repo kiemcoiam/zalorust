@@ -435,6 +435,7 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
             let mut vault_sync_running = false;
             let mut cloud_fetch_in_flight: HashSet<String> = HashSet::new();
             let mut auto_fetched_threads: HashSet<String> = HashSet::new();
+            let mut last_seen_sent: HashMap<String, String> = HashMap::new();
 
             if secure_store::load_session_secure(&mut session, &data_dir).unwrap_or(false)
                 && session.is_logged_in()
@@ -749,10 +750,27 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                 active_thread = Some(tid.clone());
                                 active_limit = 200;
                                 let _ = store.mark_thread_read(&tid);
+                                // Fast O(1) lookup by primary key instead of scanning 2000 threads
+                                let thread_meta = store.get_thread_by_id(&tid).ok().flatten();
+                                let is_group_tid =
+                                    thread_meta.as_ref().map(|t| t.is_group).unwrap_or(false);
+                                let is_cloud_self = send2me_id_of(&session)
+                                    .map(|s| s == tid)
+                                    .unwrap_or(false);
+
                                 let mut local_is_empty = false;
                                 match store.get_messages(&tid, active_limit) {
                                     Ok(msgs) => {
                                         local_is_empty = msgs.is_empty();
+                                        if !is_cloud_self {
+                                            spawn_send_seen_if_needed(
+                                                &session,
+                                                &tid,
+                                                is_group_tid,
+                                                &msgs,
+                                                &mut last_seen_sent,
+                                            );
+                                        }
                                         if session.is_logged_in() && config.cache.auto_download_images {
                                             for m in &msgs {
                                                 if (m.media_hash.is_none() && m.media_url.is_some())
@@ -788,14 +806,6 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                     emit(WorkerEvent::ThreadsLoaded(threads));
                                 }
                                 emit_stats(&store, &cache, &emit);
-
-                                // Fast O(1) lookup by primary key instead of scanning 2000 threads
-                                let thread_meta = store.get_thread_by_id(&tid).ok().flatten();
-                                let is_group_tid =
-                                    thread_meta.as_ref().map(|t| t.is_group).unwrap_or(false);
-                                let is_cloud_self = send2me_id_of(&session)
-                                    .map(|s| s == tid)
-                                    .unwrap_or(false);
 
                                 // Auto-fetch 1 recent cloud page in background if group or My Documents has 0 local msgs
                                 if local_is_empty
@@ -877,6 +887,26 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                             }
                             UiCommand::MarkThreadRead(tid) => {
                                 let _ = store.mark_thread_read(&tid);
+                                let is_grp = store
+                                    .get_thread_by_id(&tid)
+                                    .ok()
+                                    .flatten()
+                                    .map(|t| t.is_group)
+                                    .unwrap_or(false);
+                                let is_cloud_self = send2me_id_of(&session)
+                                    .map(|s| s == tid)
+                                    .unwrap_or(false);
+                                if !is_cloud_self {
+                                    if let Ok(recent_msgs) = store.get_messages(&tid, 20) {
+                                        spawn_send_seen_if_needed(
+                                            &session,
+                                            &tid,
+                                            is_grp,
+                                            &recent_msgs,
+                                            &mut last_seen_sent,
+                                        );
+                                    }
+                                }
                                 if let Ok(threads) = list_threads_with_cloud(&store, &session) {
                                     emit(WorkerEvent::ThreadsLoaded(threads));
                                 }
@@ -2670,8 +2700,17 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                         }
                                         emit(WorkerEvent::MessagesLoaded {
                                             thread_id: thread_id.clone(),
-                                            messages: list,
+                                            messages: list.clone(),
                                         });
+                                        if is_auto && !s2m.eq(&thread_id) {
+                                            spawn_send_seen_if_needed(
+                                                &session,
+                                                &thread_id,
+                                                is_group,
+                                                &list,
+                                                &mut last_seen_sent,
+                                            );
+                                        }
                                         if !is_auto {
                                             if fetched_remote > 0 {
                                                 emit(WorkerEvent::StatusBanner(format!(
@@ -2903,6 +2942,34 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                             }
                         }
 
+                        // 2-way Seen/Unread sync pushed from iPhone or other Zalo clients
+                        let seen_evs = chat::extract_ws_seen_sync(&ev, &own_uid);
+                        if !seen_evs.is_empty() {
+                            let mut seen_changed = false;
+                            for se in seen_evs {
+                                match se {
+                                    chat::SeenSyncEvent::MarkRead { thread_id, .. } => {
+                                        if store.mark_thread_read(&thread_id).is_ok() {
+                                            seen_changed = true;
+                                        }
+                                    }
+                                    chat::SeenSyncEvent::MarkUnread { thread_id, .. } => {
+                                        if active_thread.as_deref() != Some(thread_id.as_str())
+                                            && store.mark_thread_unread(&thread_id).is_ok()
+                                        {
+                                            seen_changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if seen_changed {
+                                if let Ok(threads) = list_threads_with_cloud(&store, &session) {
+                                    emit(WorkerEvent::ThreadsLoaded(threads));
+                                }
+                                emit_stats(&store, &cache, &emit);
+                            }
+                        }
+
                         let msgs = chat::extract_ws_messages(&ev, &own_uid);
                         let s2m_id = send2me_id_of(&session).unwrap_or_default().to_string();
                         let mut changed = false;
@@ -2918,15 +2985,34 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                             let is_group = m.is_group;
                             let is_live_push = ev.cmd == socket::CMD_PUSH_MSG_1_1
                                 || ev.cmd == socket::CMD_PUSH_MSG_GROUP;
-                            let inc_unread = is_live_push
-                                && !m.is_self
-                                && active_thread.as_deref() != Some(m.thread_id.as_str());
+                            let viewing_this_thread =
+                                active_thread.as_deref() == Some(m.thread_id.as_str());
+                            let inc_unread = is_live_push && !m.is_self && !viewing_this_thread;
                             let rec = chat_msg_to_record(m);
                             if store
                                 .insert_message_with_options(&rec, is_group, inc_unread)
                                 .unwrap_or(false)
                             {
                                 changed = true;
+                                // If we replied from iPhone (`is_self`), clear any stale unread badge on Desktop!
+                                if is_live_push && rec.is_self {
+                                    let _ = store.mark_thread_read(&rec.thread_id);
+                                }
+                                // If a new message arrived while actively viewing this thread on Desktop,
+                                // send `seenv2` so iPhone marks it read immediately too!
+                                if is_live_push
+                                    && !rec.is_self
+                                    && viewing_this_thread
+                                    && rec.thread_id != s2m_id
+                                {
+                                    spawn_send_seen_if_needed(
+                                        &session,
+                                        &rec.thread_id,
+                                        is_group,
+                                        std::slice::from_ref(&rec),
+                                        &mut last_seen_sent,
+                                    );
+                                }
                                 if config.cache.auto_download_images
                                     && (rec.media_url.is_some() || rec.media_thumb_url.is_some())
                                 {
@@ -3202,6 +3288,75 @@ fn send2me_id_of(session: &Session) -> Option<&str> {
         .as_ref()
         .map(|l| l.send2me_id.trim())
         .filter(|s| !s.is_empty())
+}
+
+/// Non-blocking outbound `seenv2` dispatch (deduplicated per thread + newest msg_id)
+/// so reading a thread on Desktop clears the unread badge on iPhone immediately.
+fn spawn_send_seen_if_needed(
+    session: &Session,
+    thread_id: &str,
+    is_group: bool,
+    msgs: &[MessageRecord],
+    last_seen_sent: &mut HashMap<String, String>,
+) {
+    if !session.is_logged_in() || thread_id.is_empty() {
+        return;
+    }
+    let incoming: Vec<&MessageRecord> = msgs
+        .iter()
+        .rev()
+        .filter(|m| {
+            !m.is_self
+                && !m.msg_id.starts_with("local_")
+                && m.msg_id.bytes().all(|b| b.is_ascii_digit())
+        })
+        .take(5)
+        .collect();
+    let chosen: Vec<&MessageRecord> = if !incoming.is_empty() {
+        incoming
+    } else {
+        msgs.iter()
+            .rev()
+            .filter(|m| {
+                !m.msg_id.starts_with("local_") && m.msg_id.bytes().all(|b| b.is_ascii_digit())
+            })
+            .take(1)
+            .collect()
+    };
+    let Some(newest) = chosen.first() else {
+        return;
+    };
+    if last_seen_sent.get(thread_id).map(String::as_str) == Some(newest.msg_id.as_str()) {
+        return;
+    }
+    last_seen_sent.insert(thread_id.to_string(), newest.msg_id.clone());
+
+    let targets: Vec<chat::SeenMsgTarget> = chosen
+        .into_iter()
+        .map(|m| chat::SeenMsgTarget {
+            msg_id: m.msg_id.clone(),
+            cli_msg_id: m
+                .cli_msg_id
+                .clone()
+                .filter(|s| !s.is_empty() && !s.starts_with("local_"))
+                .unwrap_or_else(|| m.msg_id.clone()),
+            sender_id: if m.sender_id.is_empty() {
+                thread_id.to_string()
+            } else {
+                m.sender_id.clone()
+            },
+            msg_type: m.msg_type.clone(),
+            ts_ms: m.ts_ms,
+        })
+        .collect();
+
+    let sess_c = session.clone();
+    let tid_c = thread_id.to_string();
+    tokio::spawn(async move {
+        if let Err(e) = chat::send_seen_event(&sess_c, &tid_c, is_group, &targets).await {
+            tracing::debug!("send_seen_event failed for {tid_c}: {e}");
+        }
+    });
 }
 
 fn list_threads_with_cloud(store: &MessageStore, session: &Session) -> anyhow::Result<Vec<ThreadRecord>> {

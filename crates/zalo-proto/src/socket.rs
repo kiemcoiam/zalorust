@@ -29,7 +29,11 @@ pub const CMD_PING: u16 = 2;
 pub const SUB_KEEP_CONNECTION: u8 = 1;
 
 pub const CMD_PUSH_MSG_1_1: u16 = 501;
+pub const CMD_DELIVERED_1_1: u16 = 502;
+pub const CMD_SEEN_1_1: u16 = 504;
 pub const CMD_PUSH_MSG_GROUP: u16 = 521;
+pub const CMD_DELIVERED_GROUP: u16 = 522;
+pub const CMD_SEEN_GROUP: u16 = 524;
 pub const CMD_PULL_MSG_1_1: u16 = 510;
 pub const CMD_PULL_MSG_GROUP: u16 = 511;
 pub const CMD_HAS_MSG: u16 = 533;
