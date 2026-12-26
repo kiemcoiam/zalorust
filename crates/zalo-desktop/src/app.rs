@@ -28,7 +28,7 @@ use zalo_store::{
 
 use zalo_sync::OAuthProvider;
 
-use crate::config::{AppConfig, QuickReply, StorageBackend};
+use crate::config::{AppConfig, QuickReply, StorageBackend, WallpaperFit};
 use crate::emoji::{self, TextSegment};
 use crate::notify::DesktopNotifier;
 use crate::phone_sync::PhoneSyncProgress;
@@ -416,6 +416,7 @@ pub struct ZaloApp {
 
     // Custom compressed soft-blur wallpaper (Dashboard & Chat)
     wallpaper_tex: Option<TextureHandle>,
+    wallpaper_ambient_tex: Option<TextureHandle>,
     wallpaper_info: Option<(u32, u32, u64)>,
     wallpaper_loaded_key: Option<(String, i32)>,
     wallpaper_pending_reload: Option<(String, i32, Instant)>,
@@ -561,6 +562,7 @@ impl ZaloApp {
             qr_title_input: String::new(),
             qr_content_input: String::new(),
             wallpaper_tex: None,
+            wallpaper_ambient_tex: None,
             wallpaper_info: None,
             wallpaper_loaded_key: None,
             wallpaper_pending_reload: None,
@@ -628,6 +630,7 @@ impl ZaloApp {
                     self.ensure_theme(ctx);
                     if self.config.desktop.wallpaper_file.trim().is_empty() {
                         self.wallpaper_tex = None;
+                        self.wallpaper_ambient_tex = None;
                         self.wallpaper_info = None;
                         self.wallpaper_loaded_key = None;
                         self.wallpaper_pending_reload = None;
@@ -1020,6 +1023,9 @@ impl ZaloApp {
                     width,
                     height,
                     rgba,
+                    ambient_width,
+                    ambient_height,
+                    ambient_rgba,
                     disk_bytes,
                     saved_width,
                     saved_height,
@@ -1032,7 +1038,17 @@ impl ZaloApp {
                         img,
                         TextureOptions::LINEAR,
                     );
+                    let amb_img = ColorImage::from_rgba_unmultiplied(
+                        [ambient_width as usize, ambient_height as usize],
+                        &ambient_rgba,
+                    );
+                    let amb_tex = ctx.load_texture(
+                        format!("custom_wallpaper_amb_{filename}"),
+                        amb_img,
+                        TextureOptions::LINEAR,
+                    );
                     self.wallpaper_tex = Some(tex);
+                    self.wallpaper_ambient_tex = Some(amb_tex);
                     self.wallpaper_info = Some((saved_width, saved_height, disk_bytes));
                     self.wallpaper_loaded_key = Some((filename.clone(), blur_tenths));
                     self.wallpaper_busy = false;
@@ -1064,6 +1080,7 @@ impl ZaloApp {
                 WorkerEvent::WallpaperCleared => {
                     self.wallpaper_busy = false;
                     self.wallpaper_tex = None;
+                    self.wallpaper_ambient_tex = None;
                     self.wallpaper_info = None;
                     self.wallpaper_loaded_key = None;
                     self.wallpaper_pending_reload = None;
@@ -2255,7 +2272,10 @@ impl ZaloApp {
                                 ui.painter(),
                                 ui.max_rect(),
                                 tex,
+                                self.wallpaper_ambient_tex.as_ref(),
                                 &p,
+                                self.config.desktop.wallpaper_fit,
+                                self.config.desktop.wallpaper_position,
                                 self.config.desktop.wallpaper_opacity,
                             );
                         }
@@ -2264,7 +2284,11 @@ impl ZaloApp {
                         ui.add_space(110.0);
                         let welcome_frame = if chat_wp_active {
                             Frame::new()
-                                .fill(wallpaper::frosted_surface(p.surface_bg, true))
+                                .fill(wallpaper::frosted_surface(
+                                    p.surface_bg,
+                                    true,
+                                    self.config.desktop.wallpaper_card_alpha,
+                                ))
                                 .stroke(Stroke::new(1.0_f32, p.border))
                                 .corner_radius(CornerRadius::same(16))
                                 .inner_margin(Margin::symmetric(28, 22))
@@ -3955,14 +3979,17 @@ impl ZaloApp {
                         }
                     });
 
-                // Paint custom blurred wallpaper behind the scrollable message canvas (pinned, aspect-fill)
+                // Paint custom blurred wallpaper behind the scrollable message canvas (pinned)
                 if self.config.desktop.wallpaper_on_chat {
                     if let Some(ref tex) = self.wallpaper_tex {
                         wallpaper::paint_wallpaper(
                             ui.painter(),
                             ui.available_rect_before_wrap(),
                             tex,
+                            self.wallpaper_ambient_tex.as_ref(),
                             &p,
+                            self.config.desktop.wallpaper_fit,
+                            self.config.desktop.wallpaper_position,
                             self.config.desktop.wallpaper_opacity,
                         );
                     }
@@ -8974,12 +9001,16 @@ impl ZaloApp {
                             ui.painter(),
                             ui.max_rect(),
                             tex,
+                            self.wallpaper_ambient_tex.as_ref(),
                             &p,
+                            self.config.desktop.wallpaper_fit,
+                            self.config.desktop.wallpaper_position,
                             self.config.desktop.wallpaper_opacity,
                         );
                     }
                 }
                 let mut p = p;
+                let card_alpha = self.config.desktop.wallpaper_card_alpha;
                 egui::ScrollArea::vertical()
                     .id_salt("zalobt_dashboard_scroll")
                     .auto_shrink([false, false])
@@ -9000,8 +9031,23 @@ impl ZaloApp {
                             } else {
                                 p.surface_bg
                             };
-                            let hero_bg = wallpaper::frosted_surface(hero_base, dash_wp_active);
-                            p.surface_bg = wallpaper::frosted_surface(p.surface_bg, dash_wp_active);
+                            let hero_bg =
+                                wallpaper::frosted_surface(hero_base, dash_wp_active, card_alpha);
+                            p.surface_bg = wallpaper::frosted_surface(
+                                p.surface_bg,
+                                dash_wp_active,
+                                card_alpha,
+                            );
+                            p.input_bg = wallpaper::frosted_surface(
+                                p.input_bg,
+                                dash_wp_active,
+                                (card_alpha + 0.14).clamp(0.35, 0.96),
+                            );
+                            p.sidebar_hover = wallpaper::frosted_surface(
+                                p.sidebar_hover,
+                                dash_wp_active,
+                                (card_alpha + 0.18).clamp(0.40, 0.96),
+                            );
                             Frame::new()
                                 .fill(hero_bg)
                                 .stroke(Stroke::new(1.2_f32, p.accent.gamma_multiply(0.45)))
@@ -11002,6 +11048,7 @@ impl ZaloApp {
         let old = self.config.desktop.wallpaper_file.clone();
         self.config.desktop.wallpaper_file.clear();
         self.wallpaper_tex = None;
+        self.wallpaper_ambient_tex = None;
         self.wallpaper_info = None;
         self.wallpaper_loaded_key = None;
         self.wallpaper_pending_reload = None;
@@ -11063,7 +11110,10 @@ impl ZaloApp {
                     &clipped,
                     prev_rect,
                     tex,
+                    self.wallpaper_ambient_tex.as_ref(),
                     &p,
+                    self.config.desktop.wallpaper_fit,
+                    self.config.desktop.wallpaper_position,
                     self.config.desktop.wallpaper_opacity,
                 );
             } else {
@@ -11164,11 +11214,86 @@ impl ZaloApp {
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Khung ảnh:").small().color(p.text_secondary));
+            for (fit_mode, label, tip) in [
+                (
+                    WallpaperFit::Contain,
+                    "🖼 Toàn ảnh (không cắt)",
+                    "Hiện trọn vẹn 100% ảnh gốc + nền mờ hòa sắc 2 bên (chuẩn cho ảnh dọc / chân dung)",
+                ),
+                (
+                    WallpaperFit::Cover,
+                    "⛶ Phủ kín khung",
+                    "Phủ kín toàn màn hình, có thể kéo thanh Căn khung bên dưới để không cắt mất mặt",
+                ),
+            ] {
+                let active = self.config.desktop.wallpaper_fit == fit_mode;
+                let btn = Button::new(RichText::new(label).small().color(if active {
+                    Color32::WHITE
+                } else {
+                    p.text_primary
+                }))
+                .fill(if active { p.accent } else { p.input_bg })
+                .corner_radius(CornerRadius::same(14));
+                if ui.add(btn).on_hover_text(tip).clicked() {
+                    self.config.desktop.wallpaper_fit = fit_mode;
+                    // Smart default position when switching fit mode
+                    if fit_mode == WallpaperFit::Cover
+                        && (self.config.desktop.wallpaper_position - 0.5).abs() < 0.02
+                    {
+                        self.config.desktop.wallpaper_position = 0.22;
+                    } else if fit_mode == WallpaperFit::Contain {
+                        self.config.desktop.wallpaper_position = 0.5;
+                    }
+                    config_dirty = true;
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let is_contain = self.config.desktop.wallpaper_fit == WallpaperFit::Contain;
+            ui.label(
+                RichText::new(if is_contain { "Vị trí:" } else { "Căn khung:" })
+                    .small()
+                    .color(p.text_secondary),
+            );
+            let stops: &[(&str, f32)] = if is_contain {
+                &[("⬅ Trái", 0.0), ("⬛ Giữa", 0.5), ("➡ Phải", 1.0)]
+            } else {
+                &[("⬆ Trên (mặt)", 0.20), ("⬛ Giữa", 0.50), ("⬇ Dưới", 0.80)]
+            };
+            for &(lbl, pos_val) in stops {
+                let active = (self.config.desktop.wallpaper_position - pos_val).abs() < 0.06;
+                let btn = Button::new(RichText::new(lbl).small().color(if active {
+                    Color32::WHITE
+                } else {
+                    p.text_primary
+                }))
+                .fill(if active { p.accent } else { p.input_bg })
+                .corner_radius(CornerRadius::same(12));
+                if ui.add(btn).clicked() {
+                    self.config.desktop.wallpaper_position = pos_val;
+                    config_dirty = true;
+                }
+            }
+            let pos_resp = ui.add(
+                egui::Slider::new(&mut self.config.desktop.wallpaper_position, 0.0..=1.0)
+                    .step_by(0.05)
+                    .custom_formatter(|v, _| format!("{}%", (v * 100.0).round() as i32)),
+            );
+            if pos_resp.drag_stopped() || (pos_resp.changed() && !pos_resp.dragged()) {
+                config_dirty = true;
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Kiểu nhanh:").small().color(p.text_secondary));
-            for (label, blur_val, op_val) in [
-                ("✨ Mờ nhẹ chuẩn", 4.0_f32, 0.30_f32),
-                ("☁ Mờ ảo tối giản", 8.5_f32, 0.24_f32),
-                ("🌿 Nét dịu", 1.2_f32, 0.42_f32),
+            for (label, blur_val, op_val, card_a) in [
+                ("✨ Chuẩn đẹp", 3.0_f32, 0.42_f32, 0.58_f32),
+                ("☁ Mờ ảo nhẹ", 7.5_f32, 0.30_f32, 0.65_f32),
+                ("🖼 Xem rõ ảnh", 0.5_f32, 0.64_f32, 0.42_f32),
             ] {
                 let active = (self.config.desktop.wallpaper_blur - blur_val).abs() < 0.4
                     && (self.config.desktop.wallpaper_opacity - op_val).abs() < 0.04;
@@ -11182,6 +11307,7 @@ impl ZaloApp {
                 if ui.add(btn).clicked() {
                     self.config.desktop.wallpaper_blur = blur_val;
                     self.config.desktop.wallpaper_opacity = op_val;
+                    self.config.desktop.wallpaper_card_alpha = card_a;
                     self.schedule_wallpaper_blur_reload(true);
                     config_dirty = true;
                 }
@@ -11207,11 +11333,26 @@ impl ZaloApp {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Độ rõ ảnh nền:").small());
             let op_resp = ui.add(
-                egui::Slider::new(&mut self.config.desktop.wallpaper_opacity, 0.08..=0.75)
+                egui::Slider::new(&mut self.config.desktop.wallpaper_opacity, 0.10..=0.90)
                     .step_by(0.02)
                     .custom_formatter(|v, _| format!("{}%", (v * 100.0).round() as i32)),
             );
             if op_resp.drag_stopped() || (op_resp.changed() && !op_resp.dragged()) {
+                config_dirty = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Độ đục thẻ Dashboard:").small());
+            let card_resp = ui
+                .add(
+                    egui::Slider::new(&mut self.config.desktop.wallpaper_card_alpha, 0.25..=0.95)
+                        .step_by(0.02)
+                        .custom_formatter(|v, _| format!("{}%", (v * 100.0).round() as i32)),
+                )
+                .on_hover_text(
+                    "Kéo sang trái để các thẻ Dashboard trong suốt như kính mờ, nhìn rõ ảnh nền phía sau",
+                );
+            if card_resp.drag_stopped() || (card_resp.changed() && !card_resp.dragged()) {
                 config_dirty = true;
             }
         });
@@ -11248,9 +11389,9 @@ impl ZaloApp {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::RIGHT_TOP, Vec2::new(-18.0, 56.0))
-            .default_width(376.0)
+            .default_width(410.0)
             .show(ctx, |ui| {
-                ui.set_width(356.0);
+                ui.set_width(390.0);
                 self.render_wallpaper_controls(ui, ctx, true);
             });
         self.show_wallpaper_popover = open;

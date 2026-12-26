@@ -22,6 +22,16 @@ pub enum StorageBackend {
     GoogleDrive,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperFit {
+    /// Fit the entire image inside the panel without cropping, flanked by a soft blurred ambient fill.
+    #[default]
+    Contain,
+    /// Fill the entire panel edge-to-edge, cropping overflow according to `wallpaper_position`.
+    Cover,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -105,10 +115,16 @@ pub struct DesktopConfig {
     pub wallpaper_on_dashboard: bool,
     /// Render the custom blurred wallpaper behind the Chat canvas.
     pub wallpaper_on_chat: bool,
+    /// How the wallpaper fits the viewport (`contain` = full uncropped photo + ambient blur, `cover` = edge-to-edge).
+    pub wallpaper_fit: WallpaperFit,
+    /// Framing alignment (`0.0` = top/left, `0.5` = center, `1.0` = bottom/right).
+    pub wallpaper_position: f32,
     /// Soft blur sigma baked once into the GPU texture (0.0 = sharp .. 12.0 = dreamy).
     pub wallpaper_blur: f32,
-    /// Visibility/intensity of the wallpaper behind the theme-matched veil (0.08..=0.80).
+    /// Visibility/intensity of the wallpaper behind the theme-matched veil (0.10..=0.90).
     pub wallpaper_opacity: f32,
+    /// Frosted glass opacity of Dashboard cards when Dashboard wallpaper is active (0.25..=0.95).
+    pub wallpaper_card_alpha: f32,
     #[serde(default = "default_quick_replies")]
     pub quick_replies: Vec<QuickReply>,
 }
@@ -224,8 +240,11 @@ impl Default for DesktopConfig {
             wallpaper_file: String::new(),
             wallpaper_on_dashboard: true,
             wallpaper_on_chat: true,
-            wallpaper_blur: 4.0,
-            wallpaper_opacity: 0.30,
+            wallpaper_fit: WallpaperFit::Contain,
+            wallpaper_position: 0.5,
+            wallpaper_blur: 3.0,
+            wallpaper_opacity: 0.40,
+            wallpaper_card_alpha: 0.58,
             quick_replies: default_quick_replies(),
         }
     }
@@ -469,8 +488,11 @@ dark_mode = true
         assert!(parsed.desktop.wallpaper_file.is_empty());
         assert!(parsed.desktop.wallpaper_on_dashboard);
         assert!(parsed.desktop.wallpaper_on_chat);
-        assert!((parsed.desktop.wallpaper_blur - 4.0).abs() < 0.01);
-        assert!((parsed.desktop.wallpaper_opacity - 0.30).abs() < 0.01);
+        assert_eq!(parsed.desktop.wallpaper_fit, WallpaperFit::Contain);
+        assert!((parsed.desktop.wallpaper_position - 0.5).abs() < 0.01);
+        assert!((parsed.desktop.wallpaper_blur - 3.0).abs() < 0.01);
+        assert!((parsed.desktop.wallpaper_opacity - 0.40).abs() < 0.01);
+        assert!((parsed.desktop.wallpaper_card_alpha - 0.58).abs() < 0.01);
         assert!(parsed.desktop.dark_mode);
         assert!(!parsed.desktop.quick_replies.is_empty());
         assert!(parsed.sync.auto_unlock_vault);
