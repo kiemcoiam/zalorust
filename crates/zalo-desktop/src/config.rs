@@ -99,6 +99,16 @@ pub struct DesktopConfig {
     pub start_on_dashboard: bool,
     pub compact_mode: bool,
     pub sidebar_collapsed: bool,
+    /// Relative filename inside `{data_dir}` for the compressed WebP wallpaper (empty = none).
+    pub wallpaper_file: String,
+    /// Render the custom blurred wallpaper behind the Dashboard view.
+    pub wallpaper_on_dashboard: bool,
+    /// Render the custom blurred wallpaper behind the Chat canvas.
+    pub wallpaper_on_chat: bool,
+    /// Soft blur sigma baked once into the GPU texture (0.0 = sharp .. 12.0 = dreamy).
+    pub wallpaper_blur: f32,
+    /// Visibility/intensity of the wallpaper behind the theme-matched veil (0.08..=0.80).
+    pub wallpaper_opacity: f32,
     #[serde(default = "default_quick_replies")]
     pub quick_replies: Vec<QuickReply>,
 }
@@ -211,6 +221,11 @@ impl Default for DesktopConfig {
             start_on_dashboard: true,
             compact_mode: false,
             sidebar_collapsed: false,
+            wallpaper_file: String::new(),
+            wallpaper_on_dashboard: true,
+            wallpaper_on_chat: true,
+            wallpaper_blur: 4.0,
+            wallpaper_opacity: 0.30,
             quick_replies: default_quick_replies(),
         }
     }
@@ -451,6 +466,11 @@ dark_mode = true
         assert!(parsed.desktop.start_on_dashboard);
         assert!(!parsed.desktop.compact_mode);
         assert!(!parsed.desktop.sidebar_collapsed);
+        assert!(parsed.desktop.wallpaper_file.is_empty());
+        assert!(parsed.desktop.wallpaper_on_dashboard);
+        assert!(parsed.desktop.wallpaper_on_chat);
+        assert!((parsed.desktop.wallpaper_blur - 4.0).abs() < 0.01);
+        assert!((parsed.desktop.wallpaper_opacity - 0.30).abs() < 0.01);
         assert!(parsed.desktop.dark_mode);
         assert!(!parsed.desktop.quick_replies.is_empty());
         assert!(parsed.sync.auto_unlock_vault);

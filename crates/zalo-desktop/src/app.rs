@@ -35,6 +35,7 @@ use crate::phone_sync::PhoneSyncProgress;
 use crate::theme::{self, AccentChoice, Palette, ThemePreset};
 use crate::tray::TrayController;
 use crate::updater::{self, UpdateInfo};
+use crate::wallpaper;
 use crate::worker::{
     spawn_worker, GroupMember, StickerPreview, UiCommand, WorkerEvent, WorkerHandle,
 };
@@ -412,6 +413,15 @@ pub struct ZaloApp {
     qr_shortcut_input: String,
     qr_title_input: String,
     qr_content_input: String,
+
+    // Custom compressed soft-blur wallpaper (Dashboard & Chat)
+    wallpaper_tex: Option<TextureHandle>,
+    wallpaper_info: Option<(u32, u32, u64)>,
+    wallpaper_loaded_key: Option<(String, i32)>,
+    wallpaper_pending_reload: Option<(String, i32, Instant)>,
+    wallpaper_busy: bool,
+    wallpaper_status: Option<String>,
+    show_wallpaper_popover: bool,
 }
 
 impl ZaloApp {
@@ -550,6 +560,13 @@ impl ZaloApp {
             qr_shortcut_input: String::new(),
             qr_title_input: String::new(),
             qr_content_input: String::new(),
+            wallpaper_tex: None,
+            wallpaper_info: None,
+            wallpaper_loaded_key: None,
+            wallpaper_pending_reload: None,
+            wallpaper_busy: false,
+            wallpaper_status: None,
+            show_wallpaper_popover: false,
         }
     }
 
@@ -609,6 +626,14 @@ impl ZaloApp {
                         self.tab = ActiveTab::Chat;
                     }
                     self.ensure_theme(ctx);
+                    if self.config.desktop.wallpaper_file.trim().is_empty() {
+                        self.wallpaper_tex = None;
+                        self.wallpaper_info = None;
+                        self.wallpaper_loaded_key = None;
+                        self.wallpaper_pending_reload = None;
+                    } else {
+                        self.schedule_wallpaper_blur_reload(true);
+                    }
                 }
                 WorkerEvent::StatusBanner(s) => {
                     self.status_banner = s;
@@ -988,6 +1013,61 @@ impl ZaloApp {
                     self.dash_recent_files = recent_files;
                     self.dash_today_birthdays = today_birthdays;
                     self.dash_recent_ecards = recent_ecards;
+                }
+                WorkerEvent::WallpaperLoaded {
+                    filename,
+                    blur_tenths,
+                    width,
+                    height,
+                    rgba,
+                    disk_bytes,
+                    saved_width,
+                    saved_height,
+                    status_note,
+                } => {
+                    let img =
+                        ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
+                    let tex = ctx.load_texture(
+                        format!("custom_wallpaper_{filename}_{blur_tenths}"),
+                        img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.wallpaper_tex = Some(tex);
+                    self.wallpaper_info = Some((saved_width, saved_height, disk_bytes));
+                    self.wallpaper_loaded_key = Some((filename.clone(), blur_tenths));
+                    self.wallpaper_busy = false;
+                    let is_new_import = status_note.is_some();
+                    if let Some(note) = status_note {
+                        self.wallpaper_status = Some(note.clone());
+                        self.status_banner = note;
+                        self.error_banner = None;
+                    }
+                    if is_new_import || self.config.desktop.wallpaper_file != filename {
+                        self.config.desktop.wallpaper_file = filename;
+                        if !self.config.desktop.wallpaper_on_dashboard
+                            && !self.config.desktop.wallpaper_on_chat
+                        {
+                            self.config.desktop.wallpaper_on_dashboard = true;
+                            self.config.desktop.wallpaper_on_chat = true;
+                        }
+                        let _ = self
+                            .worker
+                            .cmd_tx
+                            .send(UiCommand::SaveConfig(Box::new(self.config.clone())));
+                    }
+                }
+                WorkerEvent::WallpaperLoadFailed(err) => {
+                    self.wallpaper_busy = false;
+                    self.wallpaper_status = Some(format!("⚠ {err}"));
+                    self.error_banner = Some(err);
+                }
+                WorkerEvent::WallpaperCleared => {
+                    self.wallpaper_busy = false;
+                    self.wallpaper_tex = None;
+                    self.wallpaper_info = None;
+                    self.wallpaper_loaded_key = None;
+                    self.wallpaper_pending_reload = None;
+                    self.wallpaper_status = Some("Đã gỡ ảnh nền tùy chỉnh.".into());
                 }
             }
         }
@@ -2167,48 +2247,90 @@ impl ZaloApp {
                 }
 
                 let Some(tid) = self.selected_thread.clone() else {
+                    let chat_wp_active =
+                        self.config.desktop.wallpaper_on_chat && self.wallpaper_tex.is_some();
+                    if chat_wp_active {
+                        if let Some(ref tex) = self.wallpaper_tex {
+                            wallpaper::paint_wallpaper(
+                                ui.painter(),
+                                ui.max_rect(),
+                                tex,
+                                &p,
+                                self.config.desktop.wallpaper_opacity,
+                            );
+                        }
+                    }
                     ui.vertical_centered(|ui| {
-                        ui.add_space(130.0);
-                        ui.label(
-                            RichText::new("Chào mừng đến với ZaloBT")
-                                .size(23.0)
-                                .strong()
-                                .color(p.accent),
-                        );
-                        if !self.config.desktop.personal_tagline.trim().is_empty() {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(self.config.desktop.personal_tagline.trim())
-                                    .italics()
-                                    .color(p.text_secondary),
-                            );
-                        }
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(
-                                "Chọn một cuộc trò chuyện bên trái để bắt đầu nhắn tin (Ctrl+K để tìm nhanh).",
-                            )
-                            .color(p.text_secondary),
-                        );
-                        ui.add_space(16.0);
-                        if !self.status_banner.is_empty() {
-                            ui.label(
-                                RichText::new(&self.status_banner)
-                                    .small()
-                                    .color(p.text_muted),
-                            );
-                        }
-                        if let Some(ref err) = self.error_banner {
-                            ui.add_space(8.0);
+                        ui.add_space(110.0);
+                        let welcome_frame = if chat_wp_active {
                             Frame::new()
-                                .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 28))
-                                .stroke(Stroke::new(1.0_f32, p.badge_red))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(14, 8))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(err).color(p.badge_red));
-                                });
-                        }
+                                .fill(wallpaper::frosted_surface(p.surface_bg, true))
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(CornerRadius::same(16))
+                                .inner_margin(Margin::symmetric(28, 22))
+                        } else {
+                            Frame::NONE
+                        };
+                        welcome_frame.show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("Chào mừng đến với ZaloBT")
+                                        .size(23.0)
+                                        .strong()
+                                        .color(p.accent),
+                                );
+                                if !self.config.desktop.personal_tagline.trim().is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(self.config.desktop.personal_tagline.trim())
+                                            .italics()
+                                            .color(p.text_secondary),
+                                    );
+                                }
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Chọn một cuộc trò chuyện bên trái để bắt đầu nhắn tin (Ctrl+K để tìm nhanh).",
+                                    )
+                                    .color(p.text_secondary),
+                                );
+                                ui.add_space(14.0);
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new("🖼 Chọn / chỉnh ảnh nền mờ nhẹ")
+                                                .small()
+                                                .color(p.text_primary),
+                                        )
+                                        .fill(p.input_bg)
+                                        .stroke(Stroke::new(1.0_f32, p.border))
+                                        .corner_radius(CornerRadius::same(8)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.show_wallpaper_popover = !self.show_wallpaper_popover;
+                                }
+                                ui.add_space(10.0);
+                                if !self.status_banner.is_empty() {
+                                    ui.label(
+                                        RichText::new(&self.status_banner)
+                                            .small()
+                                            .color(p.text_muted),
+                                    );
+                                }
+                                if let Some(ref err) = self.error_banner {
+                                    ui.add_space(8.0);
+                                    Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 28))
+                                        .stroke(Stroke::new(1.0_f32, p.badge_red))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(14, 8))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new(err).color(p.badge_red));
+                                        });
+                                }
+                            });
+                        });
                     });
                     return;
                 };
@@ -2379,6 +2501,29 @@ impl ZaloApp {
                                 }
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let wp_btn = Button::new(
+                                    RichText::new("🖼").size(13.0).color(
+                                        if self.show_wallpaper_popover {
+                                            Color32::WHITE
+                                        } else {
+                                            p.text_primary
+                                        },
+                                    ),
+                                )
+                                .fill(if self.show_wallpaper_popover {
+                                    p.accent
+                                } else {
+                                    p.input_bg
+                                })
+                                .corner_radius(CornerRadius::same(8));
+                                if ui
+                                    .add(wp_btn)
+                                    .on_hover_text("Ảnh nền mờ nhẹ (Cửa sổ Chat & Dashboard)")
+                                    .clicked()
+                                {
+                                    self.show_wallpaper_popover = !self.show_wallpaper_popover;
+                                }
+
                                 let find_btn = Button::new(
                                     RichText::new("🔍").size(13.0).color(
                                         if self.in_chat_search_open {
@@ -3809,6 +3954,19 @@ impl ZaloApp {
                             self.near_bottom = true;
                         }
                     });
+
+                // Paint custom blurred wallpaper behind the scrollable message canvas (pinned, aspect-fill)
+                if self.config.desktop.wallpaper_on_chat {
+                    if let Some(ref tex) = self.wallpaper_tex {
+                        wallpaper::paint_wallpaper(
+                            ui.painter(),
+                            ui.available_rect_before_wrap(),
+                            tex,
+                            &p,
+                            self.config.desktop.wallpaper_opacity,
+                        );
+                    }
+                }
 
                 // Scrollable Chat Bubble Feed (Smart non-jumping scroll!)
                 let mut actions = BubbleActions::default();
@@ -7577,6 +7735,17 @@ impl ZaloApp {
                                     settings_card(
                                         ui,
                                         &p,
+                                        "🖼 Ảnh nền mờ nhẹ (Dashboard & Cửa sổ Chat — Tự động nén WebP)",
+                                        |ui| {
+                                            self.render_wallpaper_controls(ui, ctx, false);
+                                        },
+                                    );
+
+                                    ui.add_space(10.0);
+
+                                    settings_card(
+                                        ui,
+                                        &p,
                                         "Khởi động, Mật độ hiển thị, System Tray & Giới hạn ổ đĩa",
                                         |ui| {
                                             ui.checkbox(
@@ -8797,6 +8966,20 @@ impl ZaloApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.chat_bg))
             .show(ctx, |ui| {
+                let dash_wp_active =
+                    self.config.desktop.wallpaper_on_dashboard && self.wallpaper_tex.is_some();
+                if dash_wp_active {
+                    if let Some(ref tex) = self.wallpaper_tex {
+                        wallpaper::paint_wallpaper(
+                            ui.painter(),
+                            ui.max_rect(),
+                            tex,
+                            &p,
+                            self.config.desktop.wallpaper_opacity,
+                        );
+                    }
+                }
+                let mut p = p;
                 egui::ScrollArea::vertical()
                     .id_salt("zalobt_dashboard_scroll")
                     .auto_shrink([false, false])
@@ -8808,7 +8991,7 @@ impl ZaloApp {
                             ui.add_space(18.0);
 
                             // ── TẦNG 1: Hero Banner Gọn + Nút Chat & My Documents + Banner Sinh nhật/Nhắc hẹn ──
-                            let hero_bg = if p.dark {
+                            let hero_base = if p.dark {
                                 Color32::from_rgb(
                                     p.surface_bg.r().saturating_add(6),
                                     p.surface_bg.g().saturating_add(12),
@@ -8817,6 +9000,8 @@ impl ZaloApp {
                             } else {
                                 p.surface_bg
                             };
+                            let hero_bg = wallpaper::frosted_surface(hero_base, dash_wp_active);
+                            p.surface_bg = wallpaper::frosted_surface(p.surface_bg, dash_wp_active);
                             Frame::new()
                                 .fill(hero_bg)
                                 .stroke(Stroke::new(1.2_f32, p.accent.gamma_multiply(0.45)))
@@ -8951,6 +9136,34 @@ impl ZaloApp {
                                                     .clicked()
                                                 {
                                                     open_my_docs = true;
+                                                }
+                                                ui.add_space(6.0);
+                                                let wp_btn = Button::new(
+                                                    RichText::new("🖼").size(15.0).color(
+                                                        if self.show_wallpaper_popover {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            p.text_primary
+                                                        },
+                                                    ),
+                                                )
+                                                .fill(if self.show_wallpaper_popover {
+                                                    p.accent
+                                                } else {
+                                                    p.input_bg
+                                                })
+                                                .stroke(Stroke::new(1.0_f32, p.border))
+                                                .corner_radius(CornerRadius::same(10))
+                                                .min_size(Vec2::new(36.0, 36.0));
+                                                if ui
+                                                    .add(wp_btn)
+                                                    .on_hover_text(
+                                                        "Chọn / tùy chỉnh ảnh nền mờ nhẹ cho Dashboard & Chat",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.show_wallpaper_popover =
+                                                        !self.show_wallpaper_popover;
                                                 }
                                             },
                                         );
@@ -10751,11 +10964,303 @@ impl ZaloApp {
                 });
             });
     }
+    fn ensure_wallpaper_synced(&mut self, ctx: &egui::Context) {
+        if let Some((fname, blur_tenths, due)) = self.wallpaper_pending_reload.clone() {
+            if Instant::now() >= due {
+                self.wallpaper_pending_reload = None;
+                if !fname.is_empty()
+                    && self.wallpaper_loaded_key.as_ref() != Some(&(fname.clone(), blur_tenths))
+                {
+                    self.wallpaper_busy = true;
+                    let _ = self.worker.cmd_tx.send(UiCommand::ReloadWallpaper {
+                        filename: fname,
+                        blur: blur_tenths as f32 / 10.0,
+                    });
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(60));
+            }
+        }
+    }
+
+    fn pick_wallpaper_dialog(&mut self) {
+        if let Some(source_path) = rfd::FileDialog::new()
+            .set_title("Chọn ảnh nền (tự động thu gọn & nén WebP siêu nhẹ)")
+            .add_filter("Ảnh nền", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+            .pick_file()
+        {
+            self.wallpaper_busy = true;
+            self.wallpaper_status = Some("⏳ Đang thu gọn & nén ảnh nền sang WebP...".into());
+            let _ = self.worker.cmd_tx.send(UiCommand::ImportWallpaper {
+                source_path,
+                blur: self.config.desktop.wallpaper_blur,
+            });
+        }
+    }
+
+    fn clear_wallpaper(&mut self) {
+        let old = self.config.desktop.wallpaper_file.clone();
+        self.config.desktop.wallpaper_file.clear();
+        self.wallpaper_tex = None;
+        self.wallpaper_info = None;
+        self.wallpaper_loaded_key = None;
+        self.wallpaper_pending_reload = None;
+        self.wallpaper_status = Some("Đã gỡ ảnh nền tùy chỉnh.".into());
+        if !old.is_empty() {
+            let _ = self
+                .worker
+                .cmd_tx
+                .send(UiCommand::ClearWallpaper { filename: old });
+        }
+        let _ = self
+            .worker
+            .cmd_tx
+            .send(UiCommand::SaveConfig(Box::new(self.config.clone())));
+    }
+
+    fn schedule_wallpaper_blur_reload(&mut self, immediate: bool) {
+        let fname = self.config.desktop.wallpaper_file.trim().to_string();
+        if fname.is_empty() {
+            return;
+        }
+        let blur = self.config.desktop.wallpaper_blur.clamp(0.0, 16.0);
+        let blur_tenths = (blur * 10.0).round() as i32;
+        if self.wallpaper_loaded_key.as_ref() == Some(&(fname.clone(), blur_tenths)) {
+            self.wallpaper_pending_reload = None;
+            return;
+        }
+        if immediate {
+            self.wallpaper_pending_reload = None;
+            self.wallpaper_busy = true;
+            let _ = self
+                .worker
+                .cmd_tx
+                .send(UiCommand::ReloadWallpaper { filename: fname, blur });
+        } else {
+            self.wallpaper_pending_reload =
+                Some((fname, blur_tenths, Instant::now() + Duration::from_millis(120)));
+        }
+    }
+
+    fn render_wallpaper_controls(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, compact: bool) {
+        let p = self.palette;
+        let has_wp = !self.config.desktop.wallpaper_file.trim().is_empty();
+        let mut config_dirty = false;
+
+        ui.horizontal(|ui| {
+            // Live aspect-fill + theme-veil mini preview
+            let prev_size = if compact {
+                Vec2::new(88.0, 54.0)
+            } else {
+                Vec2::new(112.0, 66.0)
+            };
+            let (prev_rect, _) = ui.allocate_exact_size(prev_size, Sense::hover());
+            let pt = ui.painter();
+            pt.rect_filled(prev_rect, CornerRadius::same(8), p.chat_bg);
+            if let Some(ref tex) = self.wallpaper_tex {
+                let clipped = pt.with_clip_rect(prev_rect);
+                wallpaper::paint_wallpaper(
+                    &clipped,
+                    prev_rect,
+                    tex,
+                    &p,
+                    self.config.desktop.wallpaper_opacity,
+                );
+            } else {
+                pt.text(
+                    prev_rect.center(),
+                    Align2::CENTER_CENTER,
+                    if self.wallpaper_busy { "⏳" } else { "🖼" },
+                    egui::FontId::proportional(20.0),
+                    p.text_muted,
+                );
+            }
+            pt.rect_stroke(
+                prev_rect,
+                CornerRadius::same(8),
+                Stroke::new(1.0_f32, p.border),
+                egui::StrokeKind::Inside,
+            );
+
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let pick_label = if self.wallpaper_busy {
+                        "⏳ Đang xử lý..."
+                    } else if has_wp {
+                        "📂 Đổi ảnh nền..."
+                    } else {
+                        "📂 Chọn ảnh từ máy..."
+                    };
+                    let pick_btn = Button::new(RichText::new(pick_label).color(Color32::WHITE).strong())
+                        .fill(p.accent)
+                        .corner_radius(CornerRadius::same(8));
+                    if ui.add_enabled(!self.wallpaper_busy, pick_btn).clicked() {
+                        self.pick_wallpaper_dialog();
+                    }
+                    if has_wp {
+                        let clear_btn = Button::new(RichText::new("🗑 Xóa").color(p.text_primary))
+                            .fill(p.input_bg)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(CornerRadius::same(8));
+                        if ui.add_enabled(!self.wallpaper_busy, clear_btn).clicked() {
+                            self.clear_wallpaper();
+                        }
+                    }
+                });
+                ui.add_space(3.0);
+                if let Some((w, h, bytes)) = self.wallpaper_info {
+                    ui.label(
+                        RichText::new(format!(
+                            "✓ Đã nén siêu nhẹ: {w}×{h} • {} WebP",
+                            wallpaper::format_compact_bytes(bytes)
+                        ))
+                        .small()
+                        .color(p.online_green),
+                    );
+                } else if !has_wp {
+                    ui.label(
+                        RichText::new("Chưa có ảnh nền. Hỗ trợ JPG, PNG, WebP, GIF.")
+                            .small()
+                            .color(p.text_muted),
+                    );
+                }
+                if let Some(ref st) = self.wallpaper_status {
+                    ui.label(
+                        RichText::new(st)
+                            .small()
+                            .color(if st.starts_with('⚠') {
+                                p.badge_red
+                            } else {
+                                p.text_secondary
+                            }),
+                    );
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .checkbox(
+                    &mut self.config.desktop.wallpaper_on_dashboard,
+                    "Hiện ở Dashboard",
+                )
+                .changed()
+            {
+                config_dirty = true;
+            }
+            ui.add_space(8.0);
+            if ui
+                .checkbox(
+                    &mut self.config.desktop.wallpaper_on_chat,
+                    "Hiện ở Cửa sổ Chat",
+                )
+                .changed()
+            {
+                config_dirty = true;
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Kiểu nhanh:").small().color(p.text_secondary));
+            for (label, blur_val, op_val) in [
+                ("✨ Mờ nhẹ chuẩn", 4.0_f32, 0.30_f32),
+                ("☁ Mờ ảo tối giản", 8.5_f32, 0.24_f32),
+                ("🌿 Nét dịu", 1.2_f32, 0.42_f32),
+            ] {
+                let active = (self.config.desktop.wallpaper_blur - blur_val).abs() < 0.4
+                    && (self.config.desktop.wallpaper_opacity - op_val).abs() < 0.04;
+                let btn = Button::new(RichText::new(label).small().color(if active {
+                    Color32::WHITE
+                } else {
+                    p.text_primary
+                }))
+                .fill(if active { p.accent } else { p.input_bg })
+                .corner_radius(CornerRadius::same(14));
+                if ui.add(btn).clicked() {
+                    self.config.desktop.wallpaper_blur = blur_val;
+                    self.config.desktop.wallpaper_opacity = op_val;
+                    self.schedule_wallpaper_blur_reload(true);
+                    config_dirty = true;
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Độ mờ (Blur):").small());
+            let blur_resp = ui.add(
+                egui::Slider::new(&mut self.config.desktop.wallpaper_blur, 0.0..=12.0)
+                    .step_by(0.5)
+                    .fixed_decimals(1),
+            );
+            if blur_resp.changed() {
+                self.schedule_wallpaper_blur_reload(false);
+            }
+            if blur_resp.drag_stopped() || (blur_resp.changed() && !blur_resp.dragged()) {
+                self.schedule_wallpaper_blur_reload(true);
+                config_dirty = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Độ rõ ảnh nền:").small());
+            let op_resp = ui.add(
+                egui::Slider::new(&mut self.config.desktop.wallpaper_opacity, 0.08..=0.75)
+                    .step_by(0.02)
+                    .custom_formatter(|v, _| format!("{}%", (v * 100.0).round() as i32)),
+            );
+            if op_resp.drag_stopped() || (op_resp.changed() && !op_resp.dragged()) {
+                config_dirty = true;
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Tự động thu gọn tối đa 1280px & nén WebP (~40–120 KB), làm mờ sẵn 1 lần và phủ lớp dịu theo giao diện nên luôn dễ đọc & 0% CPU khi đứng yên.",
+            )
+            .small()
+            .color(p.text_muted),
+        );
+
+        if config_dirty {
+            let _ = self
+                .worker
+                .cmd_tx
+                .send(UiCommand::SaveConfig(Box::new(self.config.clone())));
+        }
+    }
+
+    fn render_wallpaper_popover(&mut self, ctx: &egui::Context) {
+        if !self.show_wallpaper_popover {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.show_wallpaper_popover = false;
+            return;
+        }
+        let mut open = self.show_wallpaper_popover;
+        egui::Window::new("🖼 Ảnh nền mờ nhẹ")
+            .id(Id::new("zalobt_wallpaper_popover"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-18.0, 56.0))
+            .default_width(376.0)
+            .show(ctx, |ui| {
+                ui.set_width(356.0);
+                self.render_wallpaper_controls(ui, ctx, true);
+            });
+        self.show_wallpaper_popover = open;
+    }
 }
 
 impl eframe::App for ZaloApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        self.ensure_wallpaper_synced(ctx);
         let now = Instant::now();
         self.typing_peers.retain(|_, (_, exp)| *exp > now);
         if !self.typing_peers.is_empty() {
@@ -10796,6 +11301,7 @@ impl eframe::App for ZaloApp {
             }
             ActiveTab::VaultSettings => self.render_vault_settings_view(ctx),
         }
+        self.render_wallpaper_popover(ctx);
         self.render_quick_switcher_modal(ctx);
 
         // Flush deferred @mention clicks (jump to 1-1 chat or open Contacts search)

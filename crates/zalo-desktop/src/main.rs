@@ -10,6 +10,7 @@ mod secure_store;
 mod theme;
 mod tray;
 mod updater;
+mod wallpaper;
 mod worker;
 
 use std::io::Write;

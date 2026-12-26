@@ -25,6 +25,7 @@ use crate::emoji;
 use crate::phone_sync::{PhoneSyncManager, PhoneSyncProgress};
 use crate::secure_store;
 use crate::updater::{self, UpdateInfo};
+use crate::wallpaper;
 
 const KV_WS_CURSORS: &str = "ws_cursors_v1";
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
@@ -210,6 +211,17 @@ pub enum UiCommand {
     InstallUpdate(UpdateInfo),
     LoadDashboardStats,
     QueryPeerOnline(String),
+    ImportWallpaper {
+        source_path: PathBuf,
+        blur: f32,
+    },
+    ReloadWallpaper {
+        filename: String,
+        blur: f32,
+    },
+    ClearWallpaper {
+        filename: String,
+    },
     Logout,
 }
 
@@ -347,6 +359,19 @@ pub enum WorkerEvent {
         today_birthdays: Vec<(String, String, Option<String>)>,
         recent_ecards: Vec<RecentEcardItem>,
     },
+    WallpaperLoaded {
+        filename: String,
+        blur_tenths: i32,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        disk_bytes: u64,
+        saved_width: u32,
+        saved_height: u32,
+        status_note: Option<String>,
+    },
+    WallpaperLoadFailed(String),
+    WallpaperCleared,
 }
 
 enum BgTaskResult {
@@ -2653,6 +2678,92 @@ pub fn spawn_worker(data_dir: PathBuf, repaint_ctx: egui::Context) -> WorkerHand
                                         }
                                     });
                                 }
+                            }
+                            UiCommand::ImportWallpaper { source_path, blur } => {
+                                let dd = data_dir.clone();
+                                let tx_clone = evt_tx.clone();
+                                let ctx_clone = repaint_ctx.clone();
+                                let blur_tenths = (blur.clamp(0.0, 16.0) * 10.0).round() as i32;
+                                tokio::task::spawn_blocking(move || {
+                                    match wallpaper::import_and_compress_wallpaper(&source_path, &dd) {
+                                        Ok(imported) => {
+                                            match wallpaper::load_and_bake_wallpaper(
+                                                &dd,
+                                                &imported.filename,
+                                                blur,
+                                            ) {
+                                                Ok(baked) => {
+                                                    let note = format!(
+                                                        "Đã nén ảnh nền: {} → {} WebP ({}×{} → {}×{})",
+                                                        wallpaper::format_compact_bytes(imported.orig_bytes),
+                                                        wallpaper::format_compact_bytes(imported.compressed_bytes),
+                                                        imported.orig_width,
+                                                        imported.orig_height,
+                                                        imported.saved_width,
+                                                        imported.saved_height,
+                                                    );
+                                                    let _ = tx_clone.send(WorkerEvent::WallpaperLoaded {
+                                                        filename: imported.filename,
+                                                        blur_tenths,
+                                                        width: baked.width,
+                                                        height: baked.height,
+                                                        rgba: baked.rgba,
+                                                        disk_bytes: baked.disk_bytes,
+                                                        saved_width: baked.saved_width,
+                                                        saved_height: baked.saved_height,
+                                                        status_note: Some(note),
+                                                    });
+                                                }
+                                                Err(e) => {
+                                                    let _ = tx_clone.send(
+                                                        WorkerEvent::WallpaperLoadFailed(format!(
+                                                            "Đã nén nhưng không nạp được ảnh nền: {e}"
+                                                        )),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let _ = tx_clone.send(WorkerEvent::WallpaperLoadFailed(
+                                                format!("{e}"),
+                                            ));
+                                        }
+                                    }
+                                    ctx_clone.request_repaint();
+                                });
+                            }
+                            UiCommand::ReloadWallpaper { filename, blur } => {
+                                let dd = data_dir.clone();
+                                let tx_clone = evt_tx.clone();
+                                let ctx_clone = repaint_ctx.clone();
+                                let blur_tenths = (blur.clamp(0.0, 16.0) * 10.0).round() as i32;
+                                tokio::task::spawn_blocking(move || {
+                                    match wallpaper::load_and_bake_wallpaper(&dd, &filename, blur) {
+                                        Ok(baked) => {
+                                            let _ = tx_clone.send(WorkerEvent::WallpaperLoaded {
+                                                filename,
+                                                blur_tenths,
+                                                width: baked.width,
+                                                height: baked.height,
+                                                rgba: baked.rgba,
+                                                disk_bytes: baked.disk_bytes,
+                                                saved_width: baked.saved_width,
+                                                saved_height: baked.saved_height,
+                                                status_note: None,
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = tx_clone.send(WorkerEvent::WallpaperLoadFailed(
+                                                format!("{e}"),
+                                            ));
+                                        }
+                                    }
+                                    ctx_clone.request_repaint();
+                                });
+                            }
+                            UiCommand::ClearWallpaper { filename } => {
+                                wallpaper::remove_wallpaper_file(&data_dir, &filename);
+                                emit(WorkerEvent::WallpaperCleared);
                             }
                             UiCommand::Logout => {
                                 ws_rx = None;
